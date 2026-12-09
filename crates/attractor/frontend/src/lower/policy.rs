@@ -13,7 +13,7 @@ use frontend::Diagnostics;
 use ir::{RunPolicy, TimeoutPolicy};
 
 use super::Kind;
-use crate::model::{NodeDecl, Workflow};
+use crate::model::Workflow;
 
 /// Fabro's default `stall_timeout`.
 pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -61,25 +61,24 @@ pub(super) fn run_policy(workflow: &Workflow, diags: &mut Diagnostics) -> RunPol
 
 /// Who enforces a node's `timeout`, as Fabro's handlers declare it: a
 /// command sends its deadline to the sandbox, a human gate's timeout is its
-/// answer deadline, an ACP agent hands the deadline to its turn; every other
-/// node (a native API agent, a prompt on the native backend, a wait, a nested
-/// workflow) leaves the driver's interview-aware timer in charge.
-pub(super) fn timeout_policy(kind: Kind, node: &NodeDecl, workflow: &Workflow) -> TimeoutPolicy {
+/// answer deadline, an ACP agent hands the deadline to its turn, and so does
+/// a prompt (its model request on the API, its turn on ACP); every other
+/// node (a native API agent, a wait, a nested workflow, a fan-in on the
+/// API) leaves the driver's interview-aware timer in charge. `backend` is
+/// the one the node resolved to; `prompted` says a fan-in runs a prompt.
+pub(super) fn timeout_policy(kind: Kind, prompted: bool, backend: Option<&str>) -> TimeoutPolicy {
     match kind {
         Kind::Command | Kind::Human => TimeoutPolicy::HandlerManaged,
-        Kind::Agent | Kind::Prompt => {
-            let backend = node
-                .attrs
-                .text("backend")
-                .or_else(|| workflow.attrs.text("backend"));
-            match backend.as_deref() {
-                Some("api") => TimeoutPolicy::ExecutorEnforced,
-                // An omitted agent backend dispatches to native API, whose
-                // deadline belongs to the driver rather than the session.
-                None if kind == Kind::Agent => TimeoutPolicy::ExecutorEnforced,
-                _ => TimeoutPolicy::HandlerManaged,
-            }
-        }
+        Kind::Agent | Kind::Prompt => match backend {
+            Some("api") => TimeoutPolicy::ExecutorEnforced,
+            // An omitted agent backend dispatches to native API, whose
+            // deadline belongs to the driver rather than the session.
+            None if kind == Kind::Agent => TimeoutPolicy::ExecutorEnforced,
+            _ => TimeoutPolicy::HandlerManaged,
+        },
+        // A prompted fan-in on ACP hands its deadline to the turn, as a
+        // prompt node on ACP does.
+        Kind::FanIn if prompted && backend == Some("acp") => TimeoutPolicy::HandlerManaged,
         Kind::Start
         | Kind::Exit
         | Kind::Conditional

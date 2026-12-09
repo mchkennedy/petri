@@ -154,6 +154,17 @@ pub fn shape_of(node: &NodeDecl) -> String {
     "box".into()
 }
 
+/// Where an LLM node's backend was named, lowest precedence last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendSource {
+    /// The node's own attribute, or a stylesheet rule that wrote it.
+    Node,
+    /// The graph's `backend` attribute.
+    Graph,
+    /// Nowhere: the API.
+    None,
+}
+
 /// One declared node: its engine node, its kind and its failure policy.
 #[derive(Clone, Copy)]
 struct NodeRef {

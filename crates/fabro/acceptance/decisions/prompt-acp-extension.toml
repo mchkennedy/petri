@@ -1,0 +1,9 @@
+id = "prompt-acp-extension"
+title = "Prompt nodes and prompted fan-ins run on ACP"
+scenarios = ["*"]
+bundles = ["*"]
+fabro = "`backend=\"acp\"` on a prompt node is refused by `backend_valid` (prompt nodes are API-only), and the graph's `backend=\"acp\"` reaches agent nodes only."
+petri = "A prompt node or prompted fan-in whose node, stylesheet or graph names `backend=\"acp\"` runs as one ACP agent session: the assembled prompt is the first turn, repair turns follow in the same session, every permission request is rejected, and `prompt.usage` carries the session's usage."
+user_visible_effect = "A workflow that sets ACP on a prompt node runs on Petri only; a graph-level `backend=\"acp\"` now also moves its prompt nodes and prompted fan-ins onto the ACP agent."
+reason = "Operators who run every LLM use through an ACP agent (for example a subscription-backed product) need prompt stages there too."
+acceptance = "No differential scenario sets ACP on a prompt node or a graph-level ACP backend with prompt nodes; retire when the pinned Fabro accepts ACP prompts."

@@ -9,9 +9,9 @@ use ir::{Budget, ExprId, StepRef};
 use serde_json::{Map, Value, json};
 
 use super::{
-    AGENT_TIMEOUT, COMMAND_TIMEOUT, Ctx, EnvValue, FailurePolicy, HUMAN_TIMEOUT, Kind, NodeRef,
-    ROUTES_KEY, STRUCTURAL_TIMEOUT, attrs, duration_ms, fallbacks, lints, placeholder, policy,
-    promotion, routing, settings, shape_of, skills, subagents, threads,
+    AGENT_TIMEOUT, BackendSource, COMMAND_TIMEOUT, Ctx, EnvValue, FailurePolicy, HUMAN_TIMEOUT,
+    Kind, NodeRef, ROUTES_KEY, STRUCTURAL_TIMEOUT, attrs, duration_ms, fallbacks, lints,
+    placeholder, policy, promotion, routing, settings, shape_of, skills, subagents, threads,
 };
 use crate::kinds::{
     AGENT_KIND, COMMAND_KIND, HUMAN_KIND, MAX_OUTPUT_RETRIES, PROMPT_KIND, STAGE_KIND, WAIT_KIND,
@@ -186,8 +186,13 @@ impl Ctx<'_> {
         if let Some(step) = step {
             self.b.node_mut(id).step = step;
         }
+        let (backend, _) = Self::backend_of(node, workflow);
+        let prompted = node
+            .attrs
+            .text("prompt")
+            .is_some_and(|prompt| !prompt.trim().is_empty());
         self.b.node_mut(id).budget = Budget::new(1, timeout)
-            .with_timeout_policy(policy::timeout_policy(kind, node, workflow));
+            .with_timeout_policy(policy::timeout_policy(kind, prompted, backend.as_deref()));
         self.b.node_mut(id).retry = routing::retry_policy(node, workflow, &mut self.diags);
     }
 
@@ -294,12 +299,11 @@ impl Ctx<'_> {
             config.insert("prompt".into(), Value::String(prompt));
         }
         let is_prompt = kind != Kind::Agent;
-        let backend = node
-            .attrs
-            .text("backend")
-            .or_else(|| workflow.attrs.text("backend"));
+        let (backend, source) = Self::backend_of(node, workflow);
         // Fabro's `backend_valid`: an ACP agent reads no API-only attribute.
-        let acp_backend = !is_prompt && backend.as_deref() == Some("acp");
+        // A prompt node and a prompted fan-in run on ACP too: one tool-free
+        // agent session per firing.
+        let acp_backend = backend.as_deref() == Some("acp");
         if !is_prompt {
             config.insert("permissions".into(), json!(permissions));
             if acp_backend && permissions != crate::AgentPermissions::Full {
@@ -321,20 +325,9 @@ impl Ctx<'_> {
                     "agent backend must be acp or api",
                 );
             }
-            // Fabro's `backend_valid` rule: a prompt node is API-only. The
-            // graph's `backend="acp"` applies to agent nodes only.
-            if is_prompt && backend == "acp" {
-                if node.attrs.contains("backend") {
-                    self.diags.error(
-                        "attractor.prompt_backend",
-                        node.attrs.span_of("backend", &node.span),
-                        "backend=\"acp\" is only valid on agent nodes; prompt nodes are API-only",
-                    );
-                }
-            } else {
-                config.insert("backend".into(), Value::String(backend));
-            }
+            config.insert("backend".into(), Value::String(backend));
         }
+        let _ = source;
         for key in ["model", "provider", "reasoning_effort"] {
             if let Some(value) = node.attrs.text(key) {
                 config.insert(key.into(), Value::String(value));
@@ -415,12 +408,6 @@ impl Ctx<'_> {
         let sets_acp = node.attrs.contains("acp.command") || node.attrs.contains("acp.config");
         if acp_backend {
             self.acp(node, workflow, &mut config);
-        } else if sets_acp && is_prompt {
-            self.diags.error(
-                "attractor.backend_options",
-                node.span.clone(),
-                "a prompt node cannot set acp.command or acp.config; prompt nodes are API-only",
-            );
         } else if sets_acp
             && matches!(
                 config.get("backend").and_then(Value::as_str),
@@ -439,8 +426,9 @@ impl Ctx<'_> {
             );
         }
         // An agent's processes, on either backend, see the workflow's secrets:
-        // the ACP agent itself, and a native session's tool shells.
-        if !is_prompt {
+        // the ACP agent itself, and a native session's tool shells. A prompt
+        // starts a process only on ACP.
+        if !is_prompt || acp_backend {
             let env = self.workflow_secret_env();
             if !env.is_empty() {
                 config.insert("env".into(), Value::Object(env));
@@ -449,6 +437,22 @@ impl Ctx<'_> {
         let nodes = self.b.exprs().var("nodes");
         config.insert("nodes".into(), placeholder(nodes));
         Value::Object(config)
+    }
+
+    /// The backend an LLM node runs on, and where it was named: the node's
+    /// own `backend` (or the stylesheet's), else the graph's. `None` is the
+    /// API.
+    pub(super) fn backend_of(
+        node: &NodeDecl,
+        workflow: &Workflow,
+    ) -> (Option<String>, BackendSource) {
+        if let Some(backend) = node.attrs.text("backend") {
+            return (Some(backend), BackendSource::Node);
+        }
+        if let Some(backend) = workflow.attrs.text("backend") {
+            return (Some(backend), BackendSource::Graph);
+        }
+        (None, BackendSource::None)
     }
 
     fn output_schema(&mut self, node: &NodeDecl, config: &mut Map<String, Value>) {

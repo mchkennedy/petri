@@ -34,6 +34,10 @@
 //! is warned once per hook and tool, and the client says before the first
 //! prompt what each configured hook can and cannot see.
 //!
+//! A tool-free stage (a prompt node) answers every permission request with
+//! the rejecting option instead ([`Client::deny_tools`]), whatever hooks are
+//! configured; the agent still owns the tools it never asks about.
+//!
 //! Usage from the session usage extension (`unstable_session_usage`: the
 //! `usage` a `session/prompt` response carries, and `usage_update`
 //! notifications with the context window and the cumulative cost) folds into
@@ -156,6 +160,11 @@ pub struct Client {
     cost:         Option<Cost>,
     /// The last context window report: tokens used, window size.
     context:      Option<(u64, u64)>,
+    /// A tool-free stage (a prompt node, a prompt hook): every permission
+    /// request is rejected, with this reason on the record.
+    deny_tools:   Option<String>,
+    /// Whether the tool-free stage said once that the agent owns its tools.
+    denied_once:  bool,
 }
 
 /// What arrived from the agent, sorted by JSON-RPC shape.
@@ -213,7 +222,27 @@ impl Client {
             usage: Usage::default(),
             cost: None,
             context: None,
+            deny_tools: None,
+            denied_once: false,
         })
+    }
+
+    /// Make this a tool-free session: every `session/request_permission`
+    /// is answered with the rejecting option, `reason` recorded as the
+    /// block. Best effort, as every ACP tool boundary is: an agent runs the
+    /// tools it never asks about, so the stage says once that the agent owns
+    /// its tools.
+    pub fn deny_tools(&mut self, reason: impl Into<String>) {
+        self.deny_tools = Some(reason.into());
+    }
+
+    /// The usage the session's turns reported so far: the tokens from the
+    /// session usage extension and the session's cumulative cost.
+    pub fn usage(&self) -> Usage {
+        Usage {
+            tokens: self.usage.tokens,
+            cost:   self.cost,
+        }
     }
 
     /// Bind the tool hooks this node configured. Warns about what each
@@ -245,10 +274,7 @@ impl Client {
     /// The stage's ACP metrics: the turns, the usage the session usage
     /// extension reported, and the last context window report.
     pub fn metrics(&self, turns: u64) -> BTreeMap<SmolStr, Value> {
-        let usage = Usage {
-            tokens: self.usage.tokens,
-            cost:   self.cost,
-        };
+        let usage = self.usage();
         let mut metrics = BTreeMap::from([
             ("acp.turns".into(), Value::from(turns)),
             ("acp.usage".into(), json!(usage)),
@@ -423,18 +449,38 @@ impl Client {
         call.asked = true;
         let call = call.clone();
         let hooks = self.hooks.clone();
-        let blocked = match &hooks {
-            Some(hooks) => hooks.pre_tool(&call, &self.logs).await,
-            None => None,
+        let blocked = if let Some(reason) = self.deny_tools.clone() {
+            if !self.denied_once {
+                self.denied_once = true;
+                let _ = self
+                    .logs
+                    .send(StepEvent::Log {
+                        stream: LogStream::Stderr,
+                        line:   format!(
+                            "this stage runs no tools: every permission request is rejected; \
+                             the ACP agent owns its tools and may run those it never asks \
+                             about ({reason})"
+                        ),
+                    })
+                    .await;
+            }
+            Some(reason)
+        } else {
+            match &hooks {
+                Some(hooks) => hooks.pre_tool(&call, &self.logs).await,
+                None => None,
+            }
         };
         let chosen = if let Some(reason) = &blocked {
-            let _ = self
-                .logs
-                .send(StepEvent::Log {
-                    stream: LogStream::Stderr,
-                    line:   format!("pre_tool_use hook blocked a permission request: {reason}"),
-                })
-                .await;
+            if self.deny_tools.is_none() {
+                let _ = self
+                    .logs
+                    .send(StepEvent::Log {
+                        stream: LogStream::Stderr,
+                        line:   format!("pre_tool_use hook blocked a permission request: {reason}"),
+                    })
+                    .await;
+            }
             pick("reject_once").or_else(|| pick("reject_always"))
         } else {
             let allow_always = hooks.as_ref().is_none_or(|hooks| !hooks.has_pre());

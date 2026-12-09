@@ -7,6 +7,7 @@ use std::time::Duration;
 use execution::hooks::{HookPoint, HookServiceHandle};
 use frontend_attractor::kinds::RETRY_REQUESTED_CLASS;
 use ir::{Control, Value};
+use lithos_llm::types::Usage;
 use pebble_coding_agent::{CodingAgentExport, CodingInput, InputContent, ShutdownReason};
 use serde::Deserialize;
 use smol_str::SmolStr;
@@ -15,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::AgentConfig;
-use crate::acp::{AcpError, AcpHooks, Client, Stage};
+use crate::acp::{AcpError, AcpHooks, AgentCommand, Client, Stage};
 use crate::fallback::{ModelFailure, Plan};
 use crate::hooks::{ToolHookBinding, step_view};
 use crate::pebble::{NativeSession, Resume};
@@ -128,6 +129,36 @@ impl From<AcpError> for AgentError {
     }
 }
 
+/// Start the ACP agent `command` names in the stage's scope. Its
+/// environment is the workflow's secrets and the command's own `env`,
+/// references resolved; nothing else of the run's secrets, not even a
+/// product's API key.
+pub(crate) async fn spawn_acp(command: &AgentCommand, ctx: &StepCtx) -> Result<Client, AgentError> {
+    let spec = command
+        .spec(ctx.secrets.as_ref())
+        .map_err(|e| AgentError::failed(SECRET_UNAVAILABLE_CLASS.as_str(), e))?;
+    let stage = Stage {
+        node:    ctx.node.clone(),
+        firing:  ctx.firing,
+        attempt: ctx.attempt,
+        scope:   ctx.scope,
+        masker:  ctx.secrets.masker(),
+    };
+    Client::spawn(ctx.env.as_ref(), spec, ctx.logs.clone(), stage)
+        .await
+        .map_err(|e| AgentError::failed("spawn_failed", e.to_string()))
+}
+
+/// Open the ACP session in the stage's workspace; a session that does not
+/// open stops the agent.
+pub(crate) async fn open_acp(mut client: Client, ctx: &StepCtx) -> Result<Session, AgentError> {
+    if let Err(error) = client.open_session(ctx.env.workspace_path()).await {
+        client.terminate(ctx.env.grace()).await;
+        return Err(error.into());
+    }
+    Ok(Session::Acp(Box::new(client)))
+}
+
 impl Session {
     /// Open the node's session. `resume` says where a native conversation
     /// comes from (a plan's route, or a retained export with the plan it
@@ -159,22 +190,7 @@ impl Session {
                 {
                     tracing::warn!(node = %config.node, "the ACP command owns model selection; model, provider and reasoning_effort are observer metadata");
                 }
-                // The agent's environment: the workflow's secrets and the
-                // command's own `env`, references resolved. Nothing else of
-                // the run's secrets, not even a product's API key.
-                let spec = command
-                    .spec(ctx.secrets.as_ref())
-                    .map_err(|e| AgentError::failed(SECRET_UNAVAILABLE_CLASS.as_str(), e))?;
-                let stage = Stage {
-                    node:    ctx.node.clone(),
-                    firing:  ctx.firing,
-                    attempt: ctx.attempt,
-                    scope:   ctx.scope,
-                    masker:  ctx.secrets.masker(),
-                };
-                let mut client = Client::spawn(ctx.env.as_ref(), spec, ctx.logs.clone(), stage)
-                    .await
-                    .map_err(|e| AgentError::failed("spawn_failed", e.to_string()))?;
+                let mut client = spawn_acp(&command, ctx).await?;
                 // The hook service is asked at the two boundaries ACP has (a
                 // permission request, a reported tool call finishing),
                 // whoever serves it. The service also says which tool hooks
@@ -203,11 +219,7 @@ impl Session {
                     );
                     client.with_hooks(Arc::new(hooks)).await;
                 }
-                if let Err(error) = client.open_session(ctx.env.workspace_path()).await {
-                    client.terminate(ctx.env.grace()).await;
-                    return Err(error.into());
-                }
-                Ok(Self::Acp(Box::new(client)))
+                open_acp(client, ctx).await
             }
         }
     }
@@ -283,6 +295,15 @@ impl Session {
         match self {
             Self::Acp(_) => Vec::new(),
             Self::Pebble(session) => session.take_files_touched(),
+        }
+    }
+
+    /// The usage an ACP session's turns reported; a native session reports
+    /// its own through its metrics.
+    pub(crate) fn acp_usage(&self) -> Option<Usage> {
+        match self {
+            Self::Acp(client) => Some(client.usage()),
+            Self::Pebble(_) => None,
         }
     }
 
