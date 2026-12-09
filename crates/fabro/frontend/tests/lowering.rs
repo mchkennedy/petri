@@ -1786,6 +1786,25 @@ fn the_settings_backend_default_reaches_every_llm_node() {
         json!({ "command": "agent --acp" })
     );
 
+    // Fabro's `fabro_mcp` (how it offers its run tools) is accepted in
+    // each of its values and does not reach the steps either.
+    for mode in ["auto", "http", "stdio", "off"] {
+        let graph = with_settings(
+            &source,
+            &format!(
+                "[run.agent]\nbackend = 'acp'\n\n[run.agent.acp]\ncommand = 'agent \
+                 --acp'\nread_only_mode = 'plan'\nfabro_mcp = '{mode}'\n"
+            ),
+        )
+        .graph
+        .expect("lowers");
+        assert_eq!(
+            node(&graph, "a").step.config["acp"],
+            json!({ "command": "agent --acp" }),
+            "{mode}"
+        );
+    }
+
     // An API default, or none, leaves every node on the API.
     for settings in ["[run.agent]\nbackend = 'api'\n", ""] {
         let graph = with_settings(&source, settings).graph.expect("lowers");
@@ -1999,6 +2018,8 @@ fn a_settings_backend_default_is_validated() {
         "[run.agent.acp]\ncommand = 'a'\nconfig = { command = 'b' }\n",
         "[run.agent.acp.config]\nargs = ['x']\n",
         "[run.agent.acp]\ncommand = 'a'\nread_only_mode = true\n",
+        "[run.agent.acp]\ncommand = 'a'\nfabro_mcp = 'always'\n",
+        "[run.agent.acp]\ncommand = 'a'\nfabro_mcp = true\n",
         "[run.agent.acp]\ncommand = 'a'\nmode = 'plan'\n",
     ] {
         assert!(with_settings(&source, bad).graph.is_none(), "{bad}");

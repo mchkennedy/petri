@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use execution::hooks::{HookPoint, HookServiceHandle};
 use frontend_attractor::kinds::RETRY_REQUESTED_CLASS;
+use frontend_attractor::mcps::McpServer;
 use ir::{Control, Value};
 use lithos_llm::types::Usage;
 use pebble_coding_agent::{CodingAgentExport, CodingInput, InputContent, ShutdownReason};
@@ -20,7 +21,7 @@ use crate::acp::{AcpError, AcpHooks, AgentCommand, Client, Stage};
 use crate::fallback::{ModelFailure, Plan};
 use crate::hooks::{ToolHookBinding, step_view};
 use crate::pebble::{NativeSession, Resume};
-use crate::permissions;
+use crate::{host_mcp, permissions};
 
 /// How an agent node runs. The native API agent is the default, as Fabro's
 /// `select_run_backend` picks `Api` for a node that names no backend; the
@@ -149,14 +150,54 @@ pub(crate) async fn spawn_acp(command: &AgentCommand, ctx: &StepCtx) -> Result<C
         .map_err(|e| AgentError::failed("spawn_failed", e.to_string()))
 }
 
-/// Open the ACP session in the stage's workspace; a session that does not
-/// open stops the agent.
+/// Open a tool-free ACP session (a prompt node's) in the stage's workspace,
+/// with no MCP servers; a session that does not open stops the agent.
 pub(crate) async fn open_acp(mut client: Client, ctx: &StepCtx) -> Result<Session, AgentError> {
     if let Err(error) = client.open_session(ctx.env.workspace_path()).await {
         client.terminate(ctx.env.grace()).await;
         return Err(error.into());
     }
     Ok(Session::Acp(Box::new(client)))
+}
+
+/// Open an agent node's ACP session in the stage's workspace, offering the
+/// run's configured MCP servers and the host's (`crate::host_mcp`) once
+/// `initialize` says which transports the agent takes, and report what was
+/// offered and dropped. A session that does not open stops the agent.
+async fn open_acp_agent(
+    mut client: Client,
+    mcps: &[McpServer],
+    ctx: &StepCtx,
+) -> Result<Session, AgentError> {
+    let opened = async {
+        let support = client.initialize().await?;
+        let assembled = match host_mcp::for_acp_node(mcps, ctx, support).await {
+            Ok(assembled) => assembled,
+            Err(failure) => return Ok(Err(failure)),
+        };
+        let mut report = client
+            .new_session(ctx.env.workspace_path(), assembled.servers)
+            .await?;
+        let mut dropped = assembled.withheld;
+        dropped.append(&mut report.dropped);
+        report.dropped = dropped;
+        Ok::<_, AcpError>(Ok(report))
+    }
+    .await;
+    match opened {
+        Ok(Ok(report)) => {
+            host_mcp::report(ctx, &report).await;
+            Ok(Session::Acp(Box::new(client)))
+        }
+        Ok(Err(failure)) => {
+            client.terminate(ctx.env.grace()).await;
+            Err(AgentError::failed(failure.class.as_str(), failure.message))
+        }
+        Err(error) => {
+            client.terminate(ctx.env.grace()).await;
+            Err(error.into())
+        }
+    }
 }
 
 impl Session {
@@ -219,7 +260,7 @@ impl Session {
                     );
                     client.with_hooks(Arc::new(hooks)).await;
                 }
-                open_acp(client, ctx).await
+                open_acp_agent(client, &config.mcps, ctx).await
             }
         }
     }

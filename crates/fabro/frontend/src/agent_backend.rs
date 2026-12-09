@@ -60,24 +60,40 @@ pub(crate) fn read(agent: &toml::Table, path: &str, span: &Span, diags: &mut Dia
     layer
 }
 
-/// The run's `[run.agent.acp]`: a hook's agent table, plus Fabro's
-/// `read_only_mode` (the session mode Fabro's Ask Fabro selects on the agent).
-/// The mode is Fabro's alone, so it must be a string and goes no further: the
-/// steps the run lowers to start the agent without it.
+/// The run's `[run.agent.acp]`: a hook's agent table, plus two keys that
+/// are Fabro's alone: `read_only_mode` (the session mode Fabro's Ask Fabro
+/// selects on the agent, a string) and `fabro_mcp` (how Fabro offers its run
+/// tools to the agent: `auto`, `http`, `stdio` or `off`). Both go no further:
+/// the steps the run lowers to start the agent without them, and Fabro reads
+/// them from its own settings.
 fn run_acp_agent(value: &toml::Value) -> Result<Value, String> {
     let Some(table) = value.as_table() else {
         return hooks::acp_agent(value);
     };
-    match table.get("read_only_mode") {
-        None => hooks::acp_agent(value),
-        Some(toml::Value::String(_)) => {
-            let mut table = table.clone();
-            table.remove("read_only_mode");
-            hooks::acp_agent(&toml::Value::Table(table))
-        }
-        Some(_) => Err("`read_only_mode` must be a string".into()),
+    let mut table = table.clone();
+    match table.remove("read_only_mode") {
+        None | Some(toml::Value::String(_)) => {}
+        Some(_) => return Err("`read_only_mode` must be a string".into()),
     }
+    match table.remove("fabro_mcp") {
+        None => {}
+        Some(toml::Value::String(mode)) if FABRO_MCP_MODES.contains(&mode.as_str()) => {}
+        Some(_) => {
+            return Err(format!(
+                "`fabro_mcp` must be one of {}",
+                FABRO_MCP_MODES
+                    .iter()
+                    .map(|mode| format!("`{mode}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    hooks::acp_agent(&toml::Value::Table(table))
 }
+
+/// The values Fabro's `[run.agent.acp] fabro_mcp` takes.
+const FABRO_MCP_MODES: &[&str] = &["auto", "http", "stdio", "off"];
 
 fn extension(path: &str, key: &str, span: &Span, diags: &mut Diagnostics) {
     diags.warning(

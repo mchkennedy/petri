@@ -33,6 +33,14 @@
 #   ACP_SESSION_NEW_PARAMS  the `session/new` params, as JSON
 #   ACP_WRITE_PATH          the file the edit tool writes (default hello.txt)
 #   ACP_PROMPTS_RECORD      every prompt's text, one JSON string per line
+#
+# With ACP_ECHO_SESSION_NEW set, the agent also prints the `session/new`
+# params on its stderr, as an agent that logs its configuration would:
+# Petri masks the secrets in them.
+#
+# ACP_MCP_CAPABILITIES (a JSON object, such as {"http": true}) is what
+# `initialize` advertises as `agentCapabilities.mcpCapabilities`; unset, the
+# agent advertises none (stdio only).
 import json
 import os
 import sys
@@ -243,6 +251,10 @@ for line in sys.stdin:
     method = message.get("method")
     if method == "initialize":
         result = {"protocolVersion": 1, "agentCapabilities": {}}
+        if os.environ.get("ACP_MCP_CAPABILITIES"):
+            result["agentCapabilities"]["mcpCapabilities"] = json.loads(
+                os.environ["ACP_MCP_CAPABILITIES"]
+            )
         if mode == "auth":
             result["authMethods"] = [
                 {"id": "login", "name": "Log in"},
@@ -267,6 +279,8 @@ for line in sys.stdin:
             })
     elif method == "session/new":
         record("ACP_SESSION_NEW_PARAMS", json.dumps(message.get("params", {}), separators=(",", ":")))
+        if os.environ.get("ACP_ECHO_SESSION_NEW"):
+            print(json.dumps(message.get("params", {})), file=sys.stderr, flush=True)
         if mode == "auth" and not authenticated:
             send({
                 "jsonrpc": "2.0",

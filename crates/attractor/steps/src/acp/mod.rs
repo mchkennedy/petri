@@ -60,6 +60,7 @@
 
 mod command;
 mod hooks;
+mod mcp;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -80,6 +81,7 @@ use tokio::time;
 pub use self::command::{AgentCommand, EnvValue, resolve_env};
 pub use self::hooks::AcpHooks;
 use self::hooks::{Finished, ToolCall, tool_output};
+pub use self::mcp::{AcpMcpServer, MCP_EVENT, McpDrop, McpReport, McpSupport};
 use crate::agent::INTERRUPTED_EVENT;
 use crate::hooks::WARNING_EVENT;
 
@@ -151,6 +153,9 @@ pub struct Client {
     seq:          u64,
     /// The `authMethods` the agent advertised at `initialize`.
     auth_methods: Vec<Value>,
+    /// The MCP transports beyond stdio the agent advertised at
+    /// `initialize`.
+    mcp_support:  McpSupport,
     /// The tool calls the agent named, by id.
     tools:        BTreeMap<String, ToolCall>,
     /// The tokens the session's turns used, from the session usage
@@ -218,6 +223,7 @@ impl Client {
             hooks: None,
             seq: 0,
             auth_methods: Vec::new(),
+            mcp_support: McpSupport::default(),
             tools: BTreeMap::new(),
             usage: Usage::default(),
             cost: None,
@@ -684,11 +690,17 @@ impl Client {
         }
     }
 
-    /// `initialize` then `session/new` in `cwd`. An agent that answers
-    /// `session/new` with `auth_required` is authenticated with the API-key
-    /// method it advertised (the key is in its environment), then asked
-    /// again.
+    /// `initialize` then `session/new` in `cwd`, with no MCP servers: a
+    /// hook's session.
     pub async fn open_session(&mut self, cwd: &str) -> Result<(), AcpError> {
+        self.initialize().await?;
+        self.new_session(cwd, Vec::new()).await.map(|_| ())
+    }
+
+    /// `initialize`: the protocol version, the client's capabilities (no
+    /// file system), and what the agent answers: its `authMethods` and the
+    /// MCP transports it takes beyond stdio, which it returns.
+    pub async fn initialize(&mut self) -> Result<McpSupport, AcpError> {
         let mut scratch = Turn::default();
         let id = self
             .request("initialize", json!({
@@ -702,7 +714,40 @@ impl Client {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let new_session = json!({ "cwd": cwd, "mcpServers": [] });
+        self.mcp_support = McpSupport::from_initialize(&initialized);
+        Ok(self.mcp_support)
+    }
+
+    /// `session/new` in `cwd`, after [`Self::initialize`], offering the
+    /// `servers` the agent takes: every stdio server, and an http or sse one
+    /// only when the agent advertised that transport. The report names what
+    /// was offered and what was dropped, and why. An agent that answers
+    /// `session/new` with `auth_required` is authenticated with the API-key
+    /// method it advertised (the key is in its environment), then asked
+    /// again.
+    pub async fn new_session(
+        &mut self,
+        cwd: &str,
+        servers: Vec<AcpMcpServer>,
+    ) -> Result<McpReport, AcpError> {
+        let mut scratch = Turn::default();
+        let mut report = McpReport::default();
+        let mut offered = Vec::with_capacity(servers.len());
+        for server in servers {
+            if let Some(reason) = self.mcp_support.refuses(&server) {
+                report
+                    .dropped
+                    .push(McpDrop::new(server.name(), server.transport(), reason));
+            } else {
+                report
+                    .offered
+                    .push((server.name().to_owned(), server.transport().to_owned()));
+                offered.push(server.to_wire());
+            }
+        }
+        // The params carry the servers' values (a header, an env value):
+        // they go to the agent's stdin and are never recorded.
+        let new_session = json!({ "cwd": cwd, "mcpServers": offered });
         let id = self.request("session/new", new_session.clone()).await?;
         let result = match self.response(id, "session/new", &mut scratch).await {
             Err(AcpError::Rejected {
@@ -741,7 +786,7 @@ impl Client {
             .and_then(Value::as_str)
             .ok_or_else(|| AcpError::Protocol("`session/new` returned no sessionId".into()))?;
         self.session_id = Some(session.to_string());
-        Ok(())
+        Ok(report)
     }
 
     /// One prompt turn. `control` delivers steering (`Deliver` text is queued

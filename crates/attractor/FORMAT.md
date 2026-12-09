@@ -1348,7 +1348,8 @@ anyway. Secrets in `env` and `headers` are resolved when the servers are
 named, through the run's `SecretProvider`, and never written down; the
 masker applies to every event. Sub-agents: Pebble registers MCP tools as
 inheritable by child sessions (readiness item 9d verifies that against the
-reference). ACP agents receive no MCP servers (Fabro passes none either).
+reference). An ACP agent node is offered the same servers in its
+`session/new` ("MCP servers on ACP" below).
 
 Events. Pebble's own events, recorded as `step.progress.recorded` payloads
 under the node,
@@ -1374,6 +1375,64 @@ kind, for the one fact Pebble cannot know:
 Petri emitted `fabro.mcp.server` (`starting`, `ready`, `failed`,
 `disconnected`, `stopped`) and `fabro.mcp.tool` until 2026-09-12; decision
 `pebble-events-are-the-agent-contract` records their removal.
+
+#### MCP servers on ACP
+
+An ACP agent owns its tools; what ACP lets a client give it is the
+`mcpServers` list of `session/new`, servers the agent connects to itself,
+from wherever it runs (`attractor_steps::host_mcp`). An agent node on ACP
+sends `initialize`, then `session/new` with, in order:
+
+1. the run's configured servers (the node's `mcps`), in ACP's shape: a
+   `stdio` entry is `{ name, command, args, env }` (the first element of the
+   entry's argv is the command), an `http` entry is `{ type: "http", name,
+   url, headers }`, or `type: "sse"` with `protocol = "sse"`; `env` and
+   `headers` as `{ name, value }` lists, `$secret` values resolved through
+   the run's `SecretProvider` (so registered with the masker). Placement is
+   the agent's, not Petri's host's: the agent spawns a stdio server in its
+   own environment (the scope: a container on Docker), so its command must
+   exist there, and reaches an http server over that environment's network.
+   A `sandbox` entry needs Petri to launch the server and route to its port,
+   which ACP cannot express, so it is dropped with that reason; so is an
+   entry whose secret the run cannot supply, as the native backend skips
+   it. `startup_timeout` and `tool_timeout` are the agent's own business on
+   ACP and are not passed;
+2. the servers an embedding host offers through the
+   `attractor_steps::host_mcp::HostMcpServers` capability, asked once per
+   session after `initialize` with a `HostMcpContext`: the run, invocation,
+   execution, node, firing and attempt (as `HostToolContext`), the MCP
+   transports the agent advertised, and the scope's `ExecEnv` (where the
+   agent runs: `ExecEnv::host_address` says how a process there reaches the
+   host). The host answers with servers, the values in them that are
+   sensitive (registered with the run's masker before the session opens, so
+   an agent that prints one is masked in every log and event) and the servers
+   it withheld, with reasons. A run that registered the capability on a
+   driver without the coordinator's `ExecutionIdentity` fails the node with
+   `capability_unavailable`, as `HostTools` does. The standalone runner
+   registers none.
+
+The client then offers every stdio server and an `http` or `sse` one only
+when the agent's `initialize` advertised that transport
+(`agentCapabilities.mcpCapabilities.http` / `.sse`); the others are dropped
+with `the agent does not advertise <transport> MCP support`. The
+`session/new` params carry the servers' values to the agent's stdin and are
+never recorded. Every dropped server is one stderr line on the node, `MCP
+server \`<name>\` (<transport>) not offered to the ACP agent: <reason>`, and
+the node records one `StepEvent::Custom` when anything was offered or
+dropped:
+
+| `kind` | Fields | When |
+|---|---|---|
+| `attractor.acp.mcp` | `node`, `firing`, `attempt`, `offered` (`[{ name, transport }]`), `dropped` (`[{ name, transport, reason }]`) | once per agent-node session, after `session/new` succeeds; names, transports and reasons only, never a header or env value |
+
+The tools the agent then calls are its own: they appear in the `acp`
+envelope as the agent reports them (`tool_call`, and a
+`session/request_permission` when it asks), and the run's tool hooks see
+them at those two boundaries like any ACP tool. Prompt nodes, prompted
+fan-ins and prompt hooks are tool-free and are offered no server. ACP agent
+hooks are offered none either: a hook's agent runs outside a stage, with no
+run secrets and no capabilities, and the native backend gives agent hooks
+neither MCP servers nor host tools.
 ### Skills
 
 A skill is a `<dir>/<name>/SKILL.md` file: a frontmatter block with `name:`
