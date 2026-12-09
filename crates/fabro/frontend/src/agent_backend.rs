@@ -46,7 +46,7 @@ pub(crate) fn read(agent: &toml::Table, path: &str, span: &Span, diags: &mut Dia
         extension(path, "run.agent.backend", span, diags);
     }
     if let Some(value) = agent.get("acp") {
-        match hooks::acp_agent(value) {
+        match run_acp_agent(value) {
             Ok(agent) => layer.acp = Some(agent),
             Err(problem) => diags.unsupported(
                 UNSUPPORTED_ACP,
@@ -58,6 +58,25 @@ pub(crate) fn read(agent: &toml::Table, path: &str, span: &Span, diags: &mut Dia
         extension(path, "run.agent.acp", span, diags);
     }
     layer
+}
+
+/// The run's `[run.agent.acp]`: a hook's agent table, plus Fabro's
+/// `read_only_mode` (the session mode Fabro's Ask Fabro selects on the agent).
+/// The mode is Fabro's alone, so it must be a string and goes no further: the
+/// steps the run lowers to start the agent without it.
+fn run_acp_agent(value: &toml::Value) -> Result<Value, String> {
+    let Some(table) = value.as_table() else {
+        return hooks::acp_agent(value);
+    };
+    match table.get("read_only_mode") {
+        None => hooks::acp_agent(value),
+        Some(toml::Value::String(_)) => {
+            let mut table = table.clone();
+            table.remove("read_only_mode");
+            hooks::acp_agent(&toml::Value::Table(table))
+        }
+        Some(_) => Err("`read_only_mode` must be a string".into()),
+    }
 }
 
 fn extension(path: &str, key: &str, span: &Span, diags: &mut Diagnostics) {

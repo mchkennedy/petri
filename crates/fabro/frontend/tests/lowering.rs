@@ -1773,6 +1773,19 @@ fn the_settings_backend_default_reaches_every_llm_node() {
         json!({ "config": { "command": "agent", "args": ["--acp"] } })
     );
 
+    // Fabro's `read_only_mode` (Ask Fabro's session mode) is accepted and
+    // does not reach the steps.
+    let graph = with_settings(
+        &source,
+        "[run.agent]\nbackend = 'acp'\n\n[run.agent.acp]\ncommand = 'agent --acp'\nread_only_mode = 'plan'\n",
+    )
+    .graph
+    .expect("lowers");
+    assert_eq!(
+        node(&graph, "a").step.config["acp"],
+        json!({ "command": "agent --acp" })
+    );
+
     // An API default, or none, leaves every node on the API.
     for settings in ["[run.agent]\nbackend = 'api'\n", ""] {
         let graph = with_settings(&source, settings).graph.expect("lowers");
@@ -1985,6 +1998,8 @@ fn a_settings_backend_default_is_validated() {
         "[run.agent.acp]\ncommand = ''\n",
         "[run.agent.acp]\ncommand = 'a'\nconfig = { command = 'b' }\n",
         "[run.agent.acp.config]\nargs = ['x']\n",
+        "[run.agent.acp]\ncommand = 'a'\nread_only_mode = true\n",
+        "[run.agent.acp]\ncommand = 'a'\nmode = 'plan'\n",
     ] {
         assert!(with_settings(&source, bad).graph.is_none(), "{bad}");
     }
