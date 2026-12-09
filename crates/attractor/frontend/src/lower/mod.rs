@@ -45,7 +45,7 @@ pub use promotion::ROUTES_KEY;
 pub use routing::{FailurePolicy, Policy};
 use serde_json::{Value, json};
 pub use settings::{
-    CloneSettings, EnvValue, Environment, ModelDefaults, ModelOverride, RunSettings,
+    AgentDefault, CloneSettings, EnvValue, Environment, ModelDefaults, ModelOverride, RunSettings,
 };
 pub use skills::SkillSettings;
 use smol_str::SmolStr;
@@ -161,6 +161,8 @@ enum BackendSource {
     Node,
     /// The graph's `backend` attribute.
     Graph,
+    /// The run settings' default (`[run.agent] backend`).
+    Settings,
     /// Nowhere: the API.
     None,
 }

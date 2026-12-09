@@ -47,6 +47,22 @@ pub struct RunSettings {
     /// The run's merged MCP servers, carried on every agent node
     /// (`[run.agent.mcps]`).
     pub mcps:           Vec<McpServer>,
+    /// The run's default agent backend (`[run.agent] backend` and
+    /// `[run.agent.acp]`), below every graph and node choice.
+    pub agent:          AgentDefault,
+}
+
+/// The run's default backend for every LLM use (agent nodes, prompt nodes,
+/// prompted fan-ins and hooks), the lowest precedence: a graph `backend`,
+/// a stylesheet rule and a node attribute each override it. `acp` is the
+/// ACP agent in a step's `acp` shape (`{"command": [...]}` or `{"config":
+/// {...}}`), the lowest-precedence agent for any LLM use on ACP.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentDefault {
+    /// `"api"` or `"acp"`, validated by the host frontend; `None` leaves the
+    /// API.
+    pub backend: Option<String>,
+    pub acp:     Option<Value>,
 }
 
 /// `[run.clone]`, with Fabro's defaults: enabled, 100 commits of history.

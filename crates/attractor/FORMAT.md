@@ -452,10 +452,10 @@ the coordinator registers `attractor_steps::workflow::ChildInvoker`.
   `usage` is the calls' sum as a lithos-llm `Usage` ("Usage" below).
   Both events also carry `backend` (`api` or `acp`) and `agent` (the ACP
   command's program, else null); `model` is null on ACP.
-  On `backend="acp"` (the node's, a stylesheet's or the graph's, as for an
-  agent node) the prompt runs as one ACP agent session in the node's scope
+  On `backend="acp"` (the node's, a stylesheet's, the graph's or the run
+  settings' default, as for an agent node) the prompt runs as one ACP agent session in the node's scope
   instead, and needs no model client: the agent is started from `acp.command`
-  / `acp.config` (node, graph, then `PETRI_ACP_COMMAND`) with the workflow's
+  / `acp.config` (node, graph, run settings, then `PETRI_ACP_COMMAND`) with the workflow's
   secrets, as an agent node's is ("ACP products" below); the assembled prompt
   is its first `session/prompt`, and each repair turn a further prompt in the
   same session. There is no fallback plan, no requested response format (the
@@ -492,12 +492,13 @@ the coordinator registers `attractor_steps::workflow::ChildInvoker`.
   catalog default) is required.
   `backend="acp"` starts
   the Agent Client Protocol command from `acp.command` / `acp.config` (node,
-  graph, then `PETRI_ACP_COMMAND`). The ACP command owns model selection;
+  graph, the run settings' agent, then `PETRI_ACP_COMMAND`). The ACP command owns model selection;
   model settings are observer metadata. What a real product needs, and what
   the client gives it, is under "ACP products" below. `provider` (or `default_provider`) qualifies the
   model selector, and `reasoning_effort` configures the actual model request.
-  The node's backend overrides the graph's backend; model stylesheets can also
-  select it. `acp.command` and `acp.config` are one choice wherever they are
+  The node's backend overrides the graph's backend, which overrides the run
+  settings' default (`RunSettings::agent`; Fabro's `[run.agent] backend`, see
+  `crates/fabro/FORMAT.md`); model stylesheets can also select it. `acp.command` and `acp.config` are one choice wherever they are
   inherited: a node, a `node [...]` default or an import placeholder that sets
   either replaces both from the level above, and a later statement about the
   same node replaces an earlier one's pair. An ACP node that sets neither
@@ -1510,12 +1511,13 @@ call to the prompt that compacted, so these two are a breakdown of
 | a node whose every outgoing edge has a `condition`, so no edge is the fallback | `attractor.all_conditional_edges` |
 | a node that sets both `script` and `prompt` | `attractor.script_prompt_conflict` |
 | `for_each` on a node that is not a `component` | `attractor.for_each.not_parallel` |
-| an agent, prompt node or prompted fan-in on `backend="acp"` with no `acp.command` or `acp.config` on the node or the graph | `attractor.acp_requires_command` |
+| an agent, prompt node or prompted fan-in on `backend="acp"` with no `acp.command` or `acp.config` on the node or the graph, and no ACP agent in the run settings | `attractor.acp_requires_command` |
 | `acp.command` and `acp.config` both set on a node or on the graph | `attractor.acp_both` |
 | an `acp.command` that is empty or has unbalanced quotes | `attractor.bad_acp_command` |
 | an `acp.config` that is not a JSON object with a non-empty `command` | `attractor.bad_acp_config` |
 | `acp.command` or `acp.config` on an agent or prompt node that runs on the API | `attractor.backend_options` |
 | an agent or prompt node on `backend="acp"` that sets `model`, `provider`, `reasoning_effort`, `max_tokens` or `speed` itself (a stylesheet's value does not count) | `attractor.acp_api_only_attributes` |
+| the same, when only the run settings' default backend (`RunSettings::agent`) puts the node on ACP: the attributes are dropped | `attractor.acp_default_ignores_attributes` (warning) |
 | with a model client at `Runtime::check`: a model, provider, or chain entry the catalog cannot resolve (see "Model resolution at admission") | `attractor.model.unknown` |
 | with a model client at `Runtime::check`: a `[run.model.fallbacks]` table that is malformed or keyed by a provider | `attractor.model.fallbacks` |
 

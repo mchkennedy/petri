@@ -186,7 +186,7 @@ impl Ctx<'_> {
         if let Some(step) = step {
             self.b.node_mut(id).step = step;
         }
-        let (backend, _) = Self::backend_of(node, workflow);
+        let (backend, _) = self.backend_of(node, workflow);
         let prompted = node
             .attrs
             .text("prompt")
@@ -299,23 +299,34 @@ impl Ctx<'_> {
             config.insert("prompt".into(), Value::String(prompt));
         }
         let is_prompt = kind != Kind::Agent;
-        let (backend, source) = Self::backend_of(node, workflow);
+        let (backend, source) = self.backend_of(node, workflow);
         // Fabro's `backend_valid`: an ACP agent reads no API-only attribute.
         // A prompt node and a prompted fan-in run on ACP too: one tool-free
-        // agent session per firing.
+        // agent session per firing. A node on ACP only by the run settings'
+        // default was written for any backend, so its API-only attributes
+        // are ignored with a warning rather than refused.
         let acp_backend = backend.as_deref() == Some("acp");
+        let defaulted = acp_backend && source == BackendSource::Settings;
         if !is_prompt {
             config.insert("permissions".into(), json!(permissions));
             if acp_backend && permissions != crate::AgentPermissions::Full {
-                self.diags.error(
+                let mut error = Diagnostic::error(
                     "attractor.permissions_backend",
                     node.span.clone(),
                     "backend=acp cannot enforce restricted agent permissions; use backend=api",
                 );
+                if defaulted {
+                    error = error.with_hint(format!(
+                        "the run's default backend is `acp` (`[run.agent] backend`); set \
+                         `backend=\"api\"` on node `{}` to restrict its permissions",
+                        node.id
+                    ));
+                }
+                self.diags.push(error);
             }
         }
         if acp_backend {
-            lints::acp_api_only_attributes(node, &self.styled, &mut self.diags);
+            lints::acp_api_only_attributes(node, &self.styled, defaulted, &mut self.diags);
         }
         if let Some(backend) = backend {
             if !matches!(backend.as_str(), "acp" | "api") {
@@ -327,7 +338,6 @@ impl Ctx<'_> {
             }
             config.insert("backend".into(), Value::String(backend));
         }
-        let _ = source;
         for key in ["model", "provider", "reasoning_effort"] {
             if let Some(value) = node.attrs.text(key) {
                 config.insert(key.into(), Value::String(value));
@@ -434,15 +444,21 @@ impl Ctx<'_> {
                 config.insert("env".into(), Value::Object(env));
             }
         }
+        if defaulted {
+            for key in lints::API_ONLY_ATTRS {
+                config.remove(*key);
+            }
+        }
         let nodes = self.b.exprs().var("nodes");
         config.insert("nodes".into(), placeholder(nodes));
         Value::Object(config)
     }
 
     /// The backend an LLM node runs on, and where it was named: the node's
-    /// own `backend` (or the stylesheet's), else the graph's. `None` is the
-    /// API.
+    /// own `backend` (or the stylesheet's), else the graph's, else the run
+    /// settings' default. `None` is the API.
     pub(super) fn backend_of(
+        &self,
         node: &NodeDecl,
         workflow: &Workflow,
     ) -> (Option<String>, BackendSource) {
@@ -451,6 +467,9 @@ impl Ctx<'_> {
         }
         if let Some(backend) = workflow.attrs.text("backend") {
             return (Some(backend), BackendSource::Graph);
+        }
+        if let Some(backend) = &self.settings.agent.backend {
+            return (Some(backend.clone()), BackendSource::Settings);
         }
         (None, BackendSource::None)
     }
@@ -486,15 +505,18 @@ impl Ctx<'_> {
         }
     }
 
-    /// The ACP agent of a node on `backend="acp"`, from the node or the
-    /// graph. Command and config are one choice: a node setting either
-    /// inherits neither from the graph. Naming no agent is an error.
+    /// The ACP agent of a node on `backend="acp"`, from the node, else the
+    /// graph, else the run settings (`[run.agent.acp]`). Command and config
+    /// are one choice: a node setting either inherits neither from the graph.
+    /// Naming no agent is an error.
     fn acp(&mut self, node: &NodeDecl, workflow: &Workflow, config: &mut Map<String, Value>) {
         let agent = if node.attrs.contains("acp.command") || node.attrs.contains("acp.config") {
             self.acp_agent(&node.attrs, &format!("node `{}`", node.id), &node.span)
         } else if workflow.attrs.contains("acp.command") || workflow.attrs.contains("acp.config") {
             // The graph's pair was diagnosed once, at the graph.
             self.graph_acp.clone()
+        } else if let Some(agent) = &self.settings.agent.acp {
+            Some(agent.clone())
         } else {
             lints::acp_requires_command(node, &mut self.diags);
             None

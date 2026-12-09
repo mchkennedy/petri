@@ -22,6 +22,9 @@
 #                    stays open for the next prompt (a repair turn). With
 #                    ACP_ASK_PERMISSION set, the first turn asks permission
 #                    for an `edit` tool call first and records the answer.
+#                    ACP_REPLIES_BY_PROMPT (a JSON object) answers a prompt
+#                    containing one of its keys with that key's text first,
+#                    for runs whose agents are separate processes.
 #
 # Records, each written when the variable is set:
 #   ACP_PERMISSION          the `result` of the permission answer, as JSON
@@ -214,6 +217,11 @@ def replies_turn(message):
         })
     replies = json.loads(os.environ.get("ACP_REPLIES", '["ok"]'))
     reply = replies[min(replies_sent, len(replies) - 1)]
+    by_prompt = json.loads(os.environ.get("ACP_REPLIES_BY_PROMPT", "{}"))
+    for key, text_reply in by_prompt.items():
+        if key in text:
+            reply = text_reply
+            break
     replies_sent += 1
     text_chunk("agent_message_chunk", reply)
     respond(message, {

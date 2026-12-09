@@ -360,7 +360,7 @@ fn resolve(
 /// of the two. The command line must split; the config needs a non-empty
 /// `command` (the step checks the rest of the stdio shape when it starts
 /// the agent).
-fn acp_agent(value: &toml::Value) -> Result<Value, String> {
+pub(crate) fn acp_agent(value: &toml::Value) -> Result<Value, String> {
     let Some(table) = value.as_table() else {
         return Err("must be a table with `command` or `config`".into());
     };

@@ -3079,3 +3079,90 @@ acp = {{ command = "python3 {}" }}
         "{note}"
     );
 }
+
+/// `[run.agent] backend = "acp"` alone moves a run's prompt node, prompted
+/// fan-in and prompt hook onto the ACP agent `[run.agent.acp]` names: the
+/// run needs no model client, and the node attributes name no backend.
+#[tokio::test]
+async fn the_settings_backend_default_runs_prompts_fan_ins_and_hooks_on_acp() {
+    let dir = RunDir::new("settings-acp-default");
+    let agent = scripted_agent(&dir);
+    let record = dir.path().join("prompts.jsonl");
+    let lowered = lower_all(
+        r#"digraph W {
+        start [shape=Mdiamond]
+        exit [shape=Msquare]
+        p [shape=tab, prompt="Plan the work.", model="ignored-model"]
+        fork [shape=component]
+        a [shape=parallelogram, script="echo a > a.txt"]
+        b [shape=parallelogram, script="echo b > b.txt"]
+        merge [shape=tripleoctagon, prompt="Combine the results.", timeout="60s"]
+        start -> p -> fork
+        fork -> a
+        fork -> b
+        a -> merge
+        b -> merge
+        merge -> exit
+    }"#,
+        &format!(
+            r#"
+[run.agent]
+backend = "acp"
+
+[run.agent.acp]
+command = "python3 {}"
+
+[[run.hooks]]
+name = "judge"
+event = "stage_start"
+matcher = "^p$"
+prompt = "Should this stage proceed?"
+"#,
+            agent.display()
+        ),
+    );
+    assert!(
+        lowered
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "attractor.acp_default_ignores_attributes"),
+        "{:?}",
+        lowered.diagnostics
+    );
+    let graph = with_env(lowered.graph.expect("lowers"), &[
+        ("ACP_MODE", "replies"),
+        (
+            "ACP_REPLIES_BY_PROMPT",
+            r#"{"Hook prompt": "{\"ok\": true}", "Plan the work.": "The plan.", "Combine the results.": "Combined."}"#,
+        ),
+        ("ACP_PROMPTS_RECORD", record.to_str().expect("utf-8")),
+    ]);
+    let (report, customs) = run(&dir, graph, None).await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    let kv = report.state.run_context();
+    assert_eq!(kv.get("response.p"), Some(&json!("The plan.")));
+    assert_eq!(kv.get("response.merge"), Some(&json!("Combined.")));
+    let sent = fs::read_to_string(&record).expect("the agent recorded its prompts");
+    assert_eq!(sent.lines().count(), 3, "{sent}");
+    assert!(sent.contains("Should this stage proceed?"), "{sent}");
+    assert!(sent.contains("Plan the work."), "{sent}");
+    assert!(sent.contains("Combine the results."), "{sent}");
+    let note = customs
+        .hook_notes()
+        .into_iter()
+        .find(|(n, r)| n == "p" && r["point"] == "before_attempt")
+        .expect("the hook note on p")
+        .1;
+    assert_eq!(note["hooks"][0]["state"], "executed", "{note}");
+    assert!(
+        customs
+            .hook_activity()
+            .iter()
+            .all(|(_, payload)| payload["backend"] == "acp")
+    );
+}
