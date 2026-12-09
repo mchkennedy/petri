@@ -696,7 +696,19 @@ discard is refused without running its tools), and a turn past the bound that
 asks for tools again ends the hook, which fails open with the reference's
 warning `agent hook exhausted max tool rounds, proceeding` and its usage and
 events on the record; `max_tool_rounds = 0` proceeds without a model call, as
-Fabro's empty loop does. Events, as
+Fabro's empty loop does. A prompt or agent hook may also set `backend`
+(`"api"` by default, or `"acp"`) and an `acp` table (`command = "..."` or
+`config = { command, args, env }`, as a node's `acp.command`/`acp.config`;
+without one, `PETRI_ACP_COMMAND`), a Petri extension that warns
+`fabro.petri_extension` at load. On `"acp"` the hook's evaluation is one ACP agent
+session in the firing's scope with the hook's instructions and context as
+its prompt, needing no model client: a prompt hook's session runs no tools
+(every permission request is rejected with `a prompt hook runs no tools`), an
+agent hook's agent uses its own tools (permissions allowed, since hooks fire
+no hooks), `model` and `max_tool_rounds` do not apply, and the verdict, fail
+open, usage and `hook.activity` record are as on the API, with `backend:
+"acp"` on the activity. An ACP hook's environment carries no run secrets, and
+one with no scope yet is `unsupported`. Events, as
 Fabro names them: `run_start`, `run_complete`, `run_failed`, `stage_start`,
 `stage_complete`, `stage_failed`, `stage_retrying`, `edge_selected`,
 `parallel_start`, `parallel_complete`, `sandbox_ready`, `sandbox_cleanup`,

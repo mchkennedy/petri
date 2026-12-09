@@ -2825,3 +2825,257 @@ script = "echo stage_complete:$FABRO_NODE_ID >> hooks.log"
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].1["report"]["hooks"][0]["state"], "executed");
 }
+
+// ── Prompt and agent hooks on ACP ──────────────────────────────────────────
+
+/// A prompt hook on `backend = "acp"` runs its evaluator as one tool-free
+/// ACP session in the sandbox, with no model client: the verdict decides as
+/// on the API, every permission request is rejected, the session's usage
+/// and envelopes are the hook's own record, and a missing verdict fails
+/// open.
+#[tokio::test]
+async fn prompt_hooks_on_acp_evaluate_in_one_tool_free_session() {
+    let dir = RunDir::new("hooks-prompt-acp");
+    let agent = scripted_agent(&dir);
+    let permission = dir.path().join("permission.json");
+    let prompts = dir.path().join("prompts.jsonl");
+    let graph = with_env(
+        lower(
+            r#"digraph W {
+        start [shape=Mdiamond]
+        exit [shape=Msquare]
+        a [shape=parallelogram, script="echo a > a.txt"]
+        start -> a -> exit
+    }"#,
+            &format!(
+                r#"
+[[run.hooks]]
+name = "guard"
+event = "stage_start"
+matcher = "^a$"
+prompt = "Should this stage proceed?"
+backend = "acp"
+acp = {{ command = "python3 {}" }}
+"#,
+                agent.display()
+            ),
+        ),
+        &[
+            ("ACP_MODE", "replies"),
+            (
+                "ACP_REPLIES",
+                r#"["{\"ok\": false, \"reason\": \"unsafe stage\"}"]"#,
+            ),
+            ("ACP_ASK_PERMISSION", "1"),
+            ("ACP_PERMISSION", permission.to_str().expect("utf-8")),
+            ("ACP_PROMPTS_RECORD", prompts.to_str().expect("utf-8")),
+        ],
+    );
+    let (report, customs) = run(&dir, graph, None).await;
+    assert_eq!(report.status, RunStatus::Failed);
+    assert!(!workspace(&dir).join("a.txt").exists(), "ok:false blocks");
+    let sent = fs::read_to_string(&prompts).expect("the agent recorded the prompt");
+    assert!(
+        sent.contains("Hook prompt: Should this stage proceed?"),
+        "{sent}"
+    );
+    assert!(sent.contains(r#"\"node_id\": \"a\""#), "{sent}");
+    let answered = fs::read_to_string(&permission).expect("the agent recorded the answer");
+    assert!(answered.contains(r#""optionId":"reject""#), "{answered}");
+    let note = customs
+        .hook_notes()
+        .into_iter()
+        .find(|(n, r)| n == "a" && r["point"] == "before_attempt")
+        .expect("the hook note on a")
+        .1;
+    assert_eq!(note["decision"]["reason"], "unsafe stage", "{note}");
+    assert_eq!(note["hooks"][0]["state"], "executed");
+    let usage = &note["hooks"][0]["usage"];
+    assert_eq!(usage["requests"], 1, "{note}");
+    assert_eq!(usage["usage"]["tokens"]["input"], 10, "{note}");
+    assert_eq!(usage["tool_calls"], 1, "the call it asked about: {note}");
+    let activity = customs.hook_activity();
+    assert!(
+        !activity.is_empty(),
+        "the session's envelopes are the hook's"
+    );
+    for (_, payload) in &activity {
+        assert_eq!(payload["backend"], "acp", "{payload}");
+        assert_eq!(payload["hook"]["hook"], "guard", "{payload}");
+    }
+    assert!(
+        activity.iter().any(|(_, payload)| {
+            payload["envelope"]["event"]["method"] == "session/request_permission"
+                && payload["envelope"]["event"]["blocked"] == "a prompt hook runs no tools"
+        }),
+        "{activity:?}"
+    );
+
+    // An answer that is not a verdict fails open, and the stage runs.
+    let dir = RunDir::new("hooks-prompt-acp-open");
+    let agent = scripted_agent(&dir);
+    let graph = with_env(
+        lower(
+            r#"digraph W {
+        start [shape=Mdiamond]
+        exit [shape=Msquare]
+        a [shape=parallelogram, script="echo a > a.txt"]
+        start -> a -> exit
+    }"#,
+            &format!(
+                r#"
+[[run.hooks]]
+name = "guard"
+event = "stage_start"
+prompt = "Should this stage proceed?"
+backend = "acp"
+acp = {{ config = {{ command = "python3", args = ["{}"] }} }}
+"#,
+                agent.display()
+            ),
+        ),
+        &[
+            ("ACP_MODE", "replies"),
+            ("ACP_REPLIES", r#"["I am not sure"]"#),
+        ],
+    );
+    let (report, customs) = run(&dir, graph, None).await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    assert!(workspace(&dir).join("a.txt").exists());
+    let note = customs
+        .hook_notes()
+        .into_iter()
+        .find(|(n, r)| n == "a" && r["point"] == "before_attempt")
+        .expect("the hook note on a")
+        .1;
+    assert_eq!(note["hooks"][0]["state"], "failed_open", "{note}");
+}
+
+/// An agent hook on `backend = "acp"` hands its task to an ACP agent session
+/// in the sandbox: the agent uses its own tools (its permission request is
+/// allowed, since hooks fire no hooks), and its verdict decides.
+#[tokio::test]
+async fn agent_hooks_on_acp_hand_the_task_to_an_acp_session() {
+    let dir = RunDir::new("hooks-agent-acp");
+    let agent = scripted_agent(&dir);
+    let permission = dir.path().join("permission.json");
+    let graph = with_env(
+        lower(
+            r#"digraph W {
+        start [shape=Mdiamond]
+        exit [shape=Msquare]
+        a [shape=parallelogram, script="echo a > a.txt"]
+        start -> a -> exit
+    }"#,
+            &format!(
+                r#"
+[[run.hooks]]
+name = "verify"
+event = "stage_start"
+matcher = "^a$"
+agent = "enabled"
+prompt = "Do the tests pass?"
+backend = "acp"
+acp = {{ command = "python3 {}" }}
+"#,
+                agent.display()
+            ),
+        ),
+        &[
+            ("ACP_MODE", "replies"),
+            (
+                "ACP_REPLIES",
+                r#"["{\"ok\": false, \"reason\": \"tests fail\"}"]"#,
+            ),
+            ("ACP_ASK_PERMISSION", "1"),
+            ("ACP_PERMISSION", permission.to_str().expect("utf-8")),
+        ],
+    );
+    let (report, customs) = run(&dir, graph, None).await;
+    assert_eq!(report.status, RunStatus::Failed);
+    assert!(!workspace(&dir).join("a.txt").exists());
+    let answered = fs::read_to_string(&permission).expect("the agent recorded the answer");
+    assert!(answered.contains(r#""optionId":"always""#), "{answered}");
+    let note = customs
+        .hook_notes()
+        .into_iter()
+        .find(|(n, r)| n == "a" && r["point"] == "before_attempt")
+        .expect("the hook note on a")
+        .1;
+    assert_eq!(note["decision"]["reason"], "tests fail", "{note}");
+    assert_eq!(note["hooks"][0]["usage"]["requests"], 1, "{note}");
+    assert!(
+        customs
+            .hook_activity()
+            .iter()
+            .all(|(_, payload)| payload["backend"] == "acp"),
+    );
+    assert!(
+        permission_exchanges(&customs).is_empty(),
+        "the hook's session is not the stage's: {:?}",
+        permission_exchanges(&customs)
+    );
+}
+
+/// An ACP hook that outlives its timeout fails open, and the agent is
+/// stopped.
+#[tokio::test]
+async fn an_acp_hook_timeout_fails_open() {
+    let dir = RunDir::new("hooks-acp-timeout");
+    let agent = fake_agent(&dir);
+    let graph = with_env(
+        lower(
+            r#"digraph W {
+        start [shape=Mdiamond]
+        exit [shape=Msquare]
+        a [shape=parallelogram, script="echo a > a.txt"]
+        start -> a -> exit
+    }"#,
+            &format!(
+                r#"
+[[run.hooks]]
+name = "slow"
+event = "stage_start"
+matcher = "^a$"
+prompt = "Wait."
+timeout = "500ms"
+backend = "acp"
+acp = {{ command = "python3 {}" }}
+"#,
+                agent.display()
+            ),
+        ),
+        &[("ACP_MODE", "timeout")],
+    );
+    let started = Instant::now();
+    let (report, customs) = run(&dir, graph, None).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    let note = customs
+        .hook_notes()
+        .into_iter()
+        .find(|(n, r)| n == "a" && r["point"] == "before_attempt")
+        .expect("the hook note on a")
+        .1;
+    assert_eq!(note["hooks"][0]["state"], "failed_open", "{note}");
+    assert!(
+        note["hooks"][0]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("timed out after 500 ms")),
+        "{note}"
+    );
+}

@@ -29,10 +29,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use execution::hooks::HookUsage;
-use executor::{ExecEnv, OutputMode, ProcessSpec, Sig, StdinMode};
+use executor::{ExecEnv, MapSecrets, OutputMode, ProcessSpec, SecretProvider as _, Sig, StdinMode};
 use frontend_attractor::hooks::{
     DEFAULT_MAX_TOOL_ROUNDS, DEFAULT_MODEL, HookDefinition, HookKind, TlsMode,
 };
+use ir::{Attempt, Control, FiringId, ScopeId, StepEvent};
 use lithos_llm::types::{Message, Request, ResponseFormat, Role};
 use pebble_coding_agent::events::{CodingAgentEvent, CodingEvent, EventSink, EventSinkError};
 use pebble_coding_agent::{
@@ -40,15 +41,19 @@ use pebble_coding_agent::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use smol_str::SmolStr;
+use steps::ProgressSender;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
+use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{Context, Decision, IN_HOOK};
+use crate::acp::{self, AgentCommand, Client, Stage};
 use crate::pebble::PebbleClient;
 use crate::pebble::environment::PebbleEnvironment;
-use crate::permissions;
+use crate::{agent, permissions};
 
 /// Fabro's prompt for its hook evaluator.
 const EVALUATOR_SYSTEM: &str = "You are a hook evaluator for a workflow engine. Given context \
@@ -91,8 +96,11 @@ pub struct Execution {
     /// Present when the hook made a model request, answered or not.
     pub usage:    Option<HookUsage>,
     /// Every event the hook's agent produced, in order: Pebble's
-    /// `CodingAgentEvent` envelopes.
+    /// `CodingAgentEvent` envelopes, or the ACP client's `acp` envelopes.
     pub activity: Vec<Value>,
+    /// The backend the activity came from: [`AGENT_BACKEND`], or
+    /// [`acp::BACKEND`] for a hook on an ACP agent.
+    pub backend:  &'static str,
 }
 
 impl Execution {
@@ -102,6 +110,7 @@ impl Execution {
             outcome,
             usage: None,
             activity: Vec::new(),
+            backend: AGENT_BACKEND,
         }
     }
 }
@@ -146,13 +155,20 @@ pub async fn execute(
         HookKind::Http { url, headers, tls } => {
             Execution::of(http_hook(hook, url, headers, *tls, context, http).await)
         }
-        HookKind::Prompt { prompt, model } => {
+        HookKind::Prompt { prompt, .. } if hook.kind.is_acp() => {
+            acp_hook(hook, AcpTask::Verdict(prompt), context, env).await
+        }
+        HookKind::Agent { prompt, .. } if hook.kind.is_acp() => {
+            acp_hook(hook, AcpTask::Agent(prompt), context, env).await
+        }
+        HookKind::Prompt { prompt, model, .. } => {
             prompt_hook(hook, prompt, model.as_deref(), context, client).await
         }
         HookKind::Agent {
             prompt,
             model,
             max_tool_rounds,
+            ..
         } => {
             agent_hook(
                 hook,
@@ -490,6 +506,7 @@ async fn prompt_hook(
         outcome,
         usage: Some(usage),
         activity: Vec::new(),
+        backend: AGENT_BACKEND,
     }
 }
 
@@ -602,6 +619,7 @@ impl HookEvents {
             outcome,
             usage: Some(usage),
             activity,
+            backend: AGENT_BACKEND,
         }
     }
 }
@@ -752,6 +770,203 @@ impl AgentWork {
             .build()
             .await
             .map_err(|e| format!("agent hook could not start: {e}"))
+    }
+}
+
+/// What an ACP hook asks its agent.
+enum AcpTask<'a> {
+    /// A prompt hook: evaluate with no tools.
+    Verdict(&'a str),
+    /// An agent hook: investigate with the agent's own tools, then decide.
+    Agent(&'a str),
+}
+
+/// A prompt or agent hook on an ACP agent: one session in the sandbox, one
+/// prompt turn, the verdict parsed as on the API. A prompt hook's session is
+/// tool-free (every permission request is rejected); an agent hook's agent
+/// uses its own tools, allowed always, since hooks fire no hooks. The agent
+/// gets the hook's command and its literal `env`; the hook service has no
+/// run secrets, so a `$secret` reference fails the hook open. Fail-open and
+/// the hook's timeout apply as on the API. The session belongs to a task of
+/// its own, as an agent hook's Pebble agent does, so a dropped hook future
+/// still stops the agent.
+async fn acp_hook(
+    hook: &HookDefinition,
+    task: AcpTask<'_>,
+    context: &Context,
+    env: Option<&Arc<dyn ExecEnv>>,
+) -> Execution {
+    let acp_execution = |outcome| Execution {
+        backend: acp::BACKEND,
+        ..Execution::of(outcome)
+    };
+    let Some(env) = env else {
+        return acp_execution(Executed::Unsupported(
+            "a hook on an ACP agent starts the agent in the sandbox, and no sandbox environment \
+             is available at this point"
+                .into(),
+        ));
+    };
+    let agent_config = match &hook.kind {
+        HookKind::Prompt { acp, .. } | HookKind::Agent { acp, .. } => acp.as_ref(),
+        HookKind::Command { .. } | HookKind::Http { .. } => None,
+    };
+    let command = match agent::acp_command(
+        &hook.name,
+        agent_config,
+        &BTreeMap::new(),
+        agent::default_command().as_deref(),
+    ) {
+        Ok(command) => command,
+        Err(message) => return acp_execution(Executed::Unsupported(message)),
+    };
+    let (instructions, tools) = match task {
+        AcpTask::Verdict(prompt) => (
+            format!(
+                "{EVALUATOR_SYSTEM}\n\n{}\n\nReply with only a JSON object: {{\"ok\": true}} or \
+                 {{\"ok\": false, \"reason\": \"...\"}}.",
+                evaluator_message(prompt, context)
+            ),
+            false,
+        ),
+        AcpTask::Agent(prompt) => {
+            if context.permissions != crate::AgentPermissions::Full {
+                return acp_execution(Executed::Unsupported(
+                    "backend=acp cannot enforce restricted agent permissions; set `backend = \
+                     \"api\"` on the hook"
+                        .into(),
+                ));
+            }
+            (
+                format!(
+                    "{EVALUATOR_SYSTEM}\n\n{}\n\nWhen you have decided, reply with only a JSON \
+                     object: {{\"ok\": true}} or {{\"ok\": false, \"reason\": \"...\"}}.",
+                    evaluator_message(prompt, context)
+                ),
+                true,
+            )
+        }
+    };
+    let work = AcpWork {
+        env: env.clone(),
+        command,
+        instructions,
+        tools,
+        budget: hook.timeout(),
+        node: context
+            .node_id
+            .clone()
+            .unwrap_or_else(|| format!("hook:{}", hook.name)),
+    };
+    let cancel = CancellationToken::new();
+    let guard = cancel.clone().drop_guard();
+    let task = tokio::spawn(IN_HOOK.scope(true, work.run(cancel)));
+    let outcome = task.await;
+    drop(guard);
+    match outcome {
+        Ok(execution) => execution,
+        Err(error) => acp_execution(Executed::FailedOpen(format!(
+            "ACP hook task failed: {error}"
+        ))),
+    }
+}
+
+/// One ACP hook's work, owned by the task that runs it.
+struct AcpWork {
+    env:          Arc<dyn ExecEnv>,
+    command:      AgentCommand,
+    instructions: String,
+    /// Whether the agent may use its tools (an agent hook) or every
+    /// permission request is rejected (a prompt hook).
+    tools:        bool,
+    /// The hook's timeout: the agent's start, session and turn.
+    budget:       Duration,
+    /// The stage the envelopes name: the hook's node, else the hook.
+    node:         String,
+}
+
+impl AcpWork {
+    /// Start the agent, run the one turn within the budget unless `cancel`
+    /// fires first, and stop the agent whichever way it ended. The record
+    /// carries every envelope the agent produced and the session's usage.
+    async fn run(self, cancel: CancellationToken) -> Execution {
+        let (logs, mut progress) = ProgressSender::channel(256);
+        let collect = tokio::spawn(async move {
+            let mut envelopes = Vec::new();
+            while let Some(item) = progress.recv().await {
+                if let StepEvent::Custom(value) = item.event
+                    && value["kind"] == acp::ENVELOPE_KIND
+                {
+                    envelopes.push(value);
+                }
+            }
+            envelopes
+        });
+        let grace = self.env.grace();
+        let secrets = MapSecrets::empty();
+        let stage = Stage {
+            node:    SmolStr::new(&self.node),
+            firing:  FiringId::new(0),
+            attempt: Attempt::FIRST,
+            scope:   ScopeId::new(0),
+            masker:  secrets.masker(),
+        };
+        let mut usage = HookUsage::default();
+        let outcome = match self.command.spec(&secrets) {
+            Err(message) => Executed::FailedOpen(format!("ACP hook agent: {message}")),
+            Ok(spec) => match Client::spawn(self.env.as_ref(), spec, logs, stage).await {
+                Err(error) => Executed::FailedOpen(format!("ACP hook agent: {error}")),
+                Ok(mut client) => {
+                    if !self.tools {
+                        client.deny_tools("a prompt hook runs no tools");
+                    }
+                    let (_control, mut control) = mpsc::channel::<Control>(1);
+                    let workspace = self.env.workspace_path().to_owned();
+                    let ended = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => Err("ACP hook cancelled".to_owned()),
+                        () = sleep(self.budget) => Err(format!(
+                            "ACP hook timed out after {} ms",
+                            self.budget.as_millis()
+                        )),
+                        turn = async {
+                            client.open_session(&workspace).await?;
+                            usage.requests = 1;
+                            client.prompt(&self.instructions, &mut control, grace).await
+                        } => turn.map(|turn| turn.text).map_err(|e| format!("ACP hook agent: {e}")),
+                    };
+                    usage.usage = Some(json!(client.usage()));
+                    client.terminate(grace).await;
+                    match ended {
+                        Ok(text) => verdict(&text).map_or_else(
+                            || {
+                                Executed::FailedOpen(
+                                    "the ACP agent did not return a hook verdict".into(),
+                                )
+                            },
+                            Executed::Decided,
+                        ),
+                        Err(message) => Executed::FailedOpen(message),
+                    }
+                }
+            },
+        };
+        // The client and its sender are gone: the collector ends.
+        let activity = timeout(CLEANUP_MARGIN, collect)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        usage.tool_calls = activity
+            .iter()
+            .filter(|envelope| envelope["event"]["update"]["sessionUpdate"] == "tool_call")
+            .count() as u64;
+        Execution {
+            outcome,
+            usage: Some(usage),
+            activity,
+            backend: acp::BACKEND,
+        }
     }
 }
 

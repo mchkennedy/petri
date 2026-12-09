@@ -15,6 +15,7 @@ use std::fmt;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Where the resolved list lives in `Graph.params`.
 pub const PARAM: &str = "attractor.hooks";
@@ -151,9 +152,17 @@ pub enum HookKind {
     },
     /// One model turn that answers `{"ok": bool, "reason": ...}`.
     Prompt {
-        prompt: String,
+        prompt:  String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        model:  Option<String>,
+        model:   Option<String>,
+        /// `api` (the default) or `acp`: on ACP the turn is one tool-free
+        /// agent session in the sandbox.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+        /// The ACP agent, as a step's `acp` value (`{command}` or
+        /// `{config}`), for `backend = "acp"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acp:     Option<Value>,
     },
     /// An agent with the coding tools that answers the same JSON.
     Agent {
@@ -162,10 +171,27 @@ pub enum HookKind {
         model:           Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_tool_rounds: Option<u32>,
+        /// `api` (the default) or `acp`: on ACP the task is handed to an ACP
+        /// agent session in the sandbox, which uses its own tools.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend:         Option<String>,
+        /// The ACP agent, as a step's `acp` value, for `backend = "acp"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acp:             Option<Value>,
     },
 }
 
 impl HookKind {
+    /// Whether a prompt or agent hook runs on an ACP agent.
+    pub fn is_acp(&self) -> bool {
+        match self {
+            Self::Prompt { backend, .. } | Self::Agent { backend, .. } => {
+                backend.as_deref() == Some("acp")
+            }
+            Self::Command { .. } | Self::Http { .. } => false,
+        }
+    }
+
     pub const fn name(&self) -> &'static str {
         match self {
             Self::Command { .. } => "command",

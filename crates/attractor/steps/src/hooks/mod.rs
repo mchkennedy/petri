@@ -518,6 +518,7 @@ impl LocalHooks {
                 outcome: result,
                 usage,
                 activity,
+                backend,
             } = IN_HOOK
                 .scope(
                     true,
@@ -540,7 +541,7 @@ impl LocalHooks {
                         point,
                         hook: hook.definition.name.clone(),
                     },
-                    backend: SmolStr::new(executors::AGENT_BACKEND),
+                    backend: SmolStr::new(backend),
                     envelope,
                 }));
             let mut run = HookRun {
