@@ -395,6 +395,38 @@ async fn a_prompt_node_is_offered_no_servers() {
     assert!(mcp_events(&report).is_empty());
 }
 
+/// A `session/new` that fails still reports what the session was to be
+/// offered and what was left out, so the stage shows why its agent did not
+/// start with them.
+#[tokio::test]
+async fn a_failed_session_new_still_reports_its_servers() {
+    let dir = RunDir::new("acp-mcp-failed");
+    let agent = scripted_agent(&dir);
+    // `auth` without the agent's key: `session/new` is refused.
+    let mut graph = graph(
+        &agent,
+        r#"a [prompt="Hi", on_failure="exit"] start -> a -> exit"#,
+        &[("ACP_MODE", "auth")],
+    );
+    node_config(&mut graph, "a")["mcps"] = configured_mcps();
+    let report = run_hosted(&runtime(&dir, secrets(), None), graph).await;
+    assert_eq!(report.status, RunStatus::Failed);
+    let events = mcp_events(&report);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        events[0]["offered"],
+        json!([{ "name": "fs", "transport": "stdio" }])
+    );
+    assert_eq!(events[0]["dropped"][0]["name"], "docs");
+    let lines = log_lines(&report);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("MCP server `docs` (http) not offered")),
+        "{lines:?}"
+    );
+}
+
 /// A run that registered host servers on a driver without the
 /// coordinator's identity fails the ACP agent node routably rather than run
 /// without the servers the host asked for.

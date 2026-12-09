@@ -169,12 +169,16 @@ async fn open_acp_agent(
     mcps: &[McpServer],
     ctx: &StepCtx,
 ) -> Result<Session, AgentError> {
+    // What the session was to be offered, kept so a `session/new` that fails
+    // (an agent that cannot start a stdio server, say) still reports it.
+    let mut attempted = None;
     let opened = async {
         let support = client.initialize().await?;
         let assembled = match host_mcp::for_acp_node(mcps, ctx, support).await {
             Ok(assembled) => assembled,
             Err(failure) => return Ok(Err(failure)),
         };
+        attempted = Some(host_mcp::expected_report(&assembled, support));
         let mut report = client
             .new_session(ctx.env.workspace_path(), assembled.servers)
             .await?;
@@ -194,6 +198,9 @@ async fn open_acp_agent(
             Err(AgentError::failed(failure.class.as_str(), failure.message))
         }
         Err(error) => {
+            if let Some(report) = attempted {
+                host_mcp::report(ctx, &report).await;
+            }
             client.terminate(ctx.env.grace()).await;
             Err(error.into())
         }

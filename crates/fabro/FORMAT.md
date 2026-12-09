@@ -102,9 +102,13 @@ the run on that ACP agent: agent nodes, prompt nodes, prompted fan-ins, and
 prompt and agent hooks that name no `backend` of their own. `backend = "api"`
 (or no key) keeps the API. Each key layers on its own like `[run.model]`: the
 bundle's `workflow.toml`, then `.fabro/project.toml`, then the host's
-`settings.toml`, and each layer that sets one emits `fabro.petri_extension`. A
-value that is not `api` or `acp` is `unsupported.workflow_toml.run.agent.backend`;
-an `acp` table that names no agent is `unsupported.workflow_toml.run.agent.acp`.
+`settings.toml`, and each layer that sets one emits `fabro.petri_extension`.
+The agent (`command` or `config`) is one key: the highest layer that names one
+wins whole, and a layer whose `[run.agent.acp]` sets only Fabro's own keys
+(below) names no agent and leaves it to the layers beneath. A value that is not
+`api` or `acp` is `unsupported.workflow_toml.run.agent.backend`; an `acp` table
+with any other key, or an agent that is not one, is
+`unsupported.workflow_toml.run.agent.acp`.
 
 Precedence, lowest first: the settings layers, the graph's `backend`, a
 stylesheet rule, the node's `backend`. The agent a node on ACP runs is its own

@@ -24,13 +24,15 @@ pub(crate) const UNSUPPORTED_ACP: &str = "workflow_toml.run.agent.acp";
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Layer {
     pub backend: Option<String>,
+    /// The agent the layer's `[run.agent.acp]` names; `None` when the layer
+    /// has no such table, or one with only Fabro's own keys.
     pub acp:     Option<Value>,
 }
 
 /// Read `backend` and `acp` of the `[run.agent]` table in `path`. A value
-/// that is not a backend, or an `acp` table that names no agent, is
-/// refused; a key that is set warns that Fabro's reference schema would
-/// refuse it.
+/// that is not a backend, or an `acp` table that is not an agent (nor only
+/// Fabro's own keys), is refused; a key that is set warns that Fabro's
+/// reference schema would refuse it.
 pub(crate) fn read(agent: &toml::Table, path: &str, span: &Span, diags: &mut Diagnostics) -> Layer {
     let mut layer = Layer::default();
     if let Some(value) = agent.get("backend") {
@@ -47,7 +49,7 @@ pub(crate) fn read(agent: &toml::Table, path: &str, span: &Span, diags: &mut Dia
     }
     if let Some(value) = agent.get("acp") {
         match run_acp_agent(value) {
-            Ok(agent) => layer.acp = Some(agent),
+            Ok(agent) => layer.acp = agent,
             Err(problem) => diags.unsupported(
                 UNSUPPORTED_ACP,
                 span.clone(),
@@ -65,10 +67,13 @@ pub(crate) fn read(agent: &toml::Table, path: &str, span: &Span, diags: &mut Dia
 /// selects on the agent, a string) and `fabro_mcp` (how Fabro offers its run
 /// tools to the agent: `auto`, `http`, `stdio` or `off`). Both go no further:
 /// the steps the run lowers to start the agent without them, and Fabro reads
-/// them from its own settings.
-fn run_acp_agent(value: &toml::Value) -> Result<Value, String> {
+/// them from its own settings. A table with neither `command` nor `config`
+/// names no agent (`None`): a layer may set Fabro's keys alone and leave the
+/// agent to another layer, or to each node, as Fabro layers the table key by
+/// key with the agent (`command` or `config`) as one key.
+fn run_acp_agent(value: &toml::Value) -> Result<Option<Value>, String> {
     let Some(table) = value.as_table() else {
-        return hooks::acp_agent(value);
+        return hooks::acp_agent(value).map(Some);
     };
     let mut table = table.clone();
     match table.remove("read_only_mode") {
@@ -89,7 +94,10 @@ fn run_acp_agent(value: &toml::Value) -> Result<Value, String> {
             ));
         }
     }
-    hooks::acp_agent(&toml::Value::Table(table))
+    if table.is_empty() {
+        return Ok(None);
+    }
+    hooks::acp_agent(&toml::Value::Table(table)).map(Some)
 }
 
 /// The values Fabro's `[run.agent.acp] fabro_mcp` takes.
@@ -108,7 +116,9 @@ fn extension(path: &str, key: &str, span: &Span, diags: &mut Diagnostics) {
 
 /// The run default: each key from `workflow` (what the bundle's
 /// `workflow.toml` set), else the project layer's, else the host settings
-/// layer's.
+/// layer's. The agent is one key: the highest layer that names one wins
+/// whole, and a layer that sets only Fabro's own `[run.agent.acp]` keys
+/// leaves it to the layers below.
 pub(crate) fn resolve(
     files: &dyn FileSource,
     inputs: &CompileInputs,

@@ -29,6 +29,10 @@
 //! secret the run cannot supply is dropped with the reason, as the native
 //! backend skips it.
 //!
+//! A host server whose name is already taken (by a configured server, or an
+//! earlier host server) is withheld with the reason: an agent addresses its
+//! servers by name, so the configured one keeps it.
+//!
 //! The client then drops what the agent cannot take (an http or sse server
 //! the agent did not advertise), and the node records [`MCP_EVENT`]: names,
 //! transports and reasons, never a value. Every drop is also a stderr line,
@@ -192,9 +196,35 @@ pub(crate) async fn for_acp_node(
     for value in &offer.sensitive {
         masker.register(value);
     }
-    assembled.servers.extend(offer.servers);
     assembled.withheld.extend(offer.withheld);
+    for server in offer.servers {
+        assembled.push_host(server);
+    }
     Ok(assembled)
+}
+
+impl Assembled {
+    /// Add a host server, unless a server of that name is already offered:
+    /// an agent takes one server per name, and the run's configured one
+    /// (the operator's choice) keeps it. The host's is withheld with the
+    /// reason.
+    fn push_host(&mut self, server: AcpMcpServer) {
+        if self
+            .servers
+            .iter()
+            .any(|offered| offered.name() == server.name())
+        {
+            let reason = format!(
+                "another MCP server is already named `{}`; a `[run.agent.mcps]` entry keeps \
+                 its name, so rename that entry to offer both",
+                server.name()
+            );
+            self.withheld
+                .push(McpDrop::new(server.name(), server.transport(), reason));
+        } else {
+            self.servers.push(server);
+        }
+    }
 }
 
 /// The run's configured servers in ACP's shape, their secrets resolved, in
@@ -272,6 +302,29 @@ fn resolve(
             Ok((key.clone(), text))
         })
         .collect()
+}
+
+/// The report `session/new` gives for `assembled` on an agent that takes
+/// `support`: what the client would offer and drop, with what was withheld
+/// before. The stage reports it when `session/new` fails, so what the
+/// session was offered is not lost with it.
+pub(crate) fn expected_report(assembled: &Assembled, support: McpSupport) -> McpReport {
+    let mut report = McpReport {
+        offered: Vec::new(),
+        dropped: assembled.withheld.clone(),
+    };
+    for server in &assembled.servers {
+        if let Some(reason) = support.refuses(server) {
+            report
+                .dropped
+                .push(McpDrop::new(server.name(), server.transport(), reason));
+        } else {
+            report
+                .offered
+                .push((server.name().to_owned(), server.transport().to_owned()));
+        }
+    }
+    report
 }
 
 /// Put the session's MCP report on the stage: a stderr line per dropped
@@ -381,5 +434,38 @@ mod tests {
             "***",
             "a resolved secret is masked"
         );
+    }
+
+    #[test]
+    fn a_host_server_whose_name_is_taken_is_withheld() {
+        let secrets = MapSecrets::from_pairs(&[]);
+        let mut assembled = configured(
+            &[server("fabro", McpTransport::Stdio {
+                command: vec!["own-fabro".into()],
+                env:     BTreeMap::new(),
+            })],
+            &secrets,
+        );
+        let host = |name: &str| AcpMcpServer::Http {
+            name:    name.into(),
+            url:     "http://127.0.0.1:1/mcp".into(),
+            headers: vec![],
+        };
+        assembled.push_host(host("fabro"));
+        assembled.push_host(host("other"));
+        assembled.push_host(host("other"));
+        let offered: Vec<_> = assembled
+            .servers
+            .iter()
+            .map(|server| (server.name(), server.transport()))
+            .collect();
+        assert_eq!(offered, vec![("fabro", "stdio"), ("other", "http")]);
+        let withheld: Vec<_> = assembled
+            .withheld
+            .iter()
+            .map(|drop| (drop.name.as_str(), drop.transport.as_str()))
+            .collect();
+        assert_eq!(withheld, vec![("fabro", "http"), ("other", "http")]);
+        assert!(assembled.withheld[0].reason.contains("[run.agent.mcps]"));
     }
 }

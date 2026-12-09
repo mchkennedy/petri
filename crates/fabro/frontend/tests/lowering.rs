@@ -1900,6 +1900,36 @@ fn the_settings_backend_default_is_below_the_graph_stylesheet_and_node() {
         node(&graph, "a").step.config["acp"],
         json!({ "command": "agent --acp" })
     );
+
+    // A layer that sets only Fabro's own `[run.agent.acp]` keys names no
+    // agent: the agent comes from the layer below it, or from the node.
+    let source = dot(r#"a [prompt="w"] start -> a -> exit"#);
+    let workflow = files(&[(
+        "wf/workflow.toml",
+        "[run.agent.acp]\nfabro_mcp = 'stdio'\nread_only_mode = 'plan'\n",
+    )]);
+    let graph = load(
+        "wf/workflow.fabro",
+        &source,
+        &workflow,
+        &CompileInputs::new().with_var(SETTINGS_HOOKS_VAR, ACP_DEFAULT.to_owned()),
+    )
+    .graph
+    .expect("lowers");
+    assert_eq!(
+        node(&graph, "a").step.config["acp"],
+        json!({ "command": "agent --acp" })
+    );
+    let graph = with_settings(
+        &dot(r#"a [prompt="w", acp.command="node-agent"] start -> a -> exit"#),
+        "[run.agent]\nbackend = 'acp'\n\n[run.agent.acp]\nfabro_mcp = 'off'\n",
+    )
+    .graph
+    .expect("lowers");
+    assert_eq!(
+        node(&graph, "a").step.config["acp"],
+        json!({ "command": "node-agent" })
+    );
 }
 
 /// A node on ACP only by the settings default was written for any backend:

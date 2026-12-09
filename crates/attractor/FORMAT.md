@@ -1409,7 +1409,10 @@ sends `initialize`, then `session/new` with, in order:
    it withheld, with reasons. A run that registered the capability on a
    driver without the coordinator's `ExecutionIdentity` fails the node with
    `capability_unavailable`, as `HostTools` does. The standalone runner
-   registers none.
+   registers none. A host server whose name a server before it already
+   takes (a configured one, or an earlier host server) is withheld with the
+   reason, so the agent gets one server per name and the operator's entry
+   keeps it.
 
 The client then offers every stdio server and an `http` or `sse` one only
 when the agent's `initialize` advertised that transport
@@ -1423,7 +1426,7 @@ dropped:
 
 | `kind` | Fields | When |
 |---|---|---|
-| `attractor.acp.mcp` | `node`, `firing`, `attempt`, `offered` (`[{ name, transport }]`), `dropped` (`[{ name, transport, reason }]`) | once per agent-node session, after `session/new` succeeds; names, transports and reasons only, never a header or env value |
+| `attractor.acp.mcp` | `node`, `firing`, `attempt`, `offered` (`[{ name, transport }]`), `dropped` (`[{ name, transport, reason }]`) | once per agent-node session, after `session/new` answers; when `session/new` fails, what the session was to be offered instead (the stderr lines too), so the failure keeps them; names, transports and reasons only, never a header or env value |
 
 The tools the agent then calls are its own: they appear in the `acp`
 envelope as the agent reports them (`tool_call`, and a
