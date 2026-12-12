@@ -85,6 +85,11 @@ struct Entry {
     model:           Option<String>,
     max_tool_rounds: Option<u32>,
     agent:           Option<String>,
+    /// A Petri extension on prompt and agent hooks: `api` or `acp`.
+    backend:         Option<String>,
+    /// A Petri extension: the hook's ACP agent, `{ command = "..." }` or
+    /// `{ config = { command = "...", args = [...], env = {...} } }`.
+    acp:             Option<toml::Value>,
 }
 
 /// Read the `[[run.hooks]]` entries of one settings-layer file. `source`
@@ -226,6 +231,56 @@ fn resolve(
         }
         None => None,
     };
+    let llm = entry.prompt.is_some() || agent;
+    let only_llm = entry.script.is_none() && entry.command.is_none() && entry.url.is_none();
+    if (entry.backend.is_some() || entry.acp.is_some()) && !(llm && only_llm) {
+        diags.error(
+            "fabro.hooks.backend",
+            span.clone(),
+            format!(
+                "`{path}` in `{source}`: `backend` and `acp` apply to prompt and agent hooks only"
+            ),
+        );
+        ok = false;
+    }
+    let backend = match entry.backend.as_deref() {
+        None => None,
+        Some(name @ ("api" | "acp")) => Some(name.to_owned()),
+        Some(other) => {
+            diags.error(
+                "fabro.hooks.backend",
+                span.clone(),
+                format!("`{path}` in `{source}`: `backend` must be `api` or `acp`, not `{other}`"),
+            );
+            ok = false;
+            None
+        }
+    };
+    let acp = match &entry.acp {
+        None => None,
+        Some(value) => match acp_agent(value) {
+            Ok(agent) => Some(agent),
+            Err(problem) => {
+                diags.error(
+                    "fabro.hooks.acp",
+                    span.clone(),
+                    format!("`{path}` in `{source}`: `acp` {problem}"),
+                );
+                ok = false;
+                None
+            }
+        },
+    };
+    if entry.backend.is_some() || entry.acp.is_some() {
+        diags.warning(
+            crate::PETRI_EXTENSION,
+            span.clone(),
+            format!(
+                "`{path}` in `{source}` sets `backend` or `acp`, a Petri extension; the reference \
+                 Fabro settings schema does not accept them"
+            ),
+        );
+    }
     if let Some(matcher) = &entry.matcher
         && let Err(error) = regex::Regex::new(matcher)
     {
@@ -252,14 +307,18 @@ fn resolve(
         }
     } else if agent {
         HookKind::Agent {
-            prompt:          entry.prompt.clone().unwrap_or_default(),
-            model:           entry.model.clone(),
+            prompt: entry.prompt.clone().unwrap_or_default(),
+            model: entry.model.clone(),
             max_tool_rounds: entry.max_tool_rounds,
+            backend,
+            acp,
         }
     } else if let Some(prompt) = &entry.prompt {
         HookKind::Prompt {
             prompt: prompt.clone(),
-            model:  entry.model.clone(),
+            model: entry.model.clone(),
+            backend,
+            acp,
         }
     } else {
         return None;
@@ -294,6 +353,42 @@ fn resolve(
         sandbox: entry.sandbox,
         source: Some(source.to_owned()),
     })
+}
+
+/// A hook's `acp` table as a step's `acp` value: `{ command = "line" }` is
+/// `{"command": "line"}`, `{ config = {...} }` is `{"config": {...}}`, one
+/// of the two. The command line must split; the config needs a non-empty
+/// `command` (the step checks the rest of the stdio shape when it starts
+/// the agent).
+pub(crate) fn acp_agent(value: &toml::Value) -> Result<Value, String> {
+    let Some(table) = value.as_table() else {
+        return Err("must be a table with `command` or `config`".into());
+    };
+    if let Some(key) = table
+        .keys()
+        .find(|key| !matches!(key.as_str(), "command" | "config"))
+    {
+        return Err(format!("takes `command` or `config`, not `{key}`"));
+    }
+    match (table.get("command"), table.get("config")) {
+        (Some(toml::Value::String(line)), None) => match shlex::split(line.trim()) {
+            Some(words) if !words.is_empty() => Ok(serde_json::json!({ "command": line })),
+            _ => Err("`command` must be a non-empty command line with balanced quotes".into()),
+        },
+        (None, Some(config @ toml::Value::Table(inner))) => {
+            let named = inner
+                .get("command")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|command| !command.trim().is_empty());
+            if !named {
+                return Err("`config` needs a non-empty `command`".into());
+            }
+            let json = serde_json::to_value(config).map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({ "config": json }))
+        }
+        (Some(_), Some(_)) => Err("sets both `command` and `config`".into()),
+        _ => Err("must set `command` (a string) or `config` (a table)".into()),
+    }
 }
 
 /// Fabro's `effective_name`: the event, then the first twenty characters of

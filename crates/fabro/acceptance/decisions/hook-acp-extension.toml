@@ -1,0 +1,9 @@
+id = "hook-acp-extension"
+title = "Prompt and agent hooks run on ACP"
+scenarios = ["*"]
+bundles = ["*"]
+fabro = "`[[run.hooks]]` denies unknown keys, so a hook has no `backend` or `acp`; prompt and agent hooks call the API model."
+petri = "A prompt or agent hook may set `backend = \"acp\"` and an `acp` table (or rely on `PETRI_ACP_COMMAND`); its evaluation is then one ACP agent session in the firing's scope, tool-free for a prompt hook, with the same verdict, fail-open, usage and `hook.activity` record (`backend: \"acp\"`). The keys warn `fabro.petri_extension`."
+user_visible_effect = "A settings, project or workflow layer that sets `backend` or `acp` on a hook loads on Petri only; the hook needs no model client."
+reason = "Operators who run every LLM use through an ACP agent need hooks there too."
+acceptance = "No differential scenario sets `backend` or `acp` on a hook; retire when the pinned Fabro accepts ACP hooks."

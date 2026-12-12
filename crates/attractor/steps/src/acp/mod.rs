@@ -34,6 +34,10 @@
 //! is warned once per hook and tool, and the client says before the first
 //! prompt what each configured hook can and cannot see.
 //!
+//! A tool-free stage (a prompt node) answers every permission request with
+//! the rejecting option instead ([`Client::deny_tools`]), whatever hooks are
+//! configured; the agent still owns the tools it never asks about.
+//!
 //! Usage from the session usage extension (`unstable_session_usage`: the
 //! `usage` a `session/prompt` response carries, and `usage_update`
 //! notifications with the context window and the cumulative cost) folds into
@@ -56,6 +60,7 @@
 
 mod command;
 mod hooks;
+mod mcp;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -76,6 +81,7 @@ use tokio::time;
 pub use self::command::{AgentCommand, EnvValue, resolve_env};
 pub use self::hooks::AcpHooks;
 use self::hooks::{Finished, ToolCall, tool_output};
+pub use self::mcp::{AcpMcpServer, MCP_EVENT, McpDrop, McpReport, McpSupport};
 use crate::agent::INTERRUPTED_EVENT;
 use crate::hooks::WARNING_EVENT;
 
@@ -147,6 +153,9 @@ pub struct Client {
     seq:          u64,
     /// The `authMethods` the agent advertised at `initialize`.
     auth_methods: Vec<Value>,
+    /// The MCP transports beyond stdio the agent advertised at
+    /// `initialize`.
+    mcp_support:  McpSupport,
     /// The tool calls the agent named, by id.
     tools:        BTreeMap<String, ToolCall>,
     /// The tokens the session's turns used, from the session usage
@@ -156,6 +165,11 @@ pub struct Client {
     cost:         Option<Cost>,
     /// The last context window report: tokens used, window size.
     context:      Option<(u64, u64)>,
+    /// A tool-free stage (a prompt node, a prompt hook): every permission
+    /// request is rejected, with this reason on the record.
+    deny_tools:   Option<String>,
+    /// Whether the tool-free stage said once that the agent owns its tools.
+    denied_once:  bool,
 }
 
 /// What arrived from the agent, sorted by JSON-RPC shape.
@@ -209,11 +223,32 @@ impl Client {
             hooks: None,
             seq: 0,
             auth_methods: Vec::new(),
+            mcp_support: McpSupport::default(),
             tools: BTreeMap::new(),
             usage: Usage::default(),
             cost: None,
             context: None,
+            deny_tools: None,
+            denied_once: false,
         })
+    }
+
+    /// Make this a tool-free session: every `session/request_permission`
+    /// is answered with the rejecting option, `reason` recorded as the
+    /// block. Best effort, as every ACP tool boundary is: an agent runs the
+    /// tools it never asks about, so the stage says once that the agent owns
+    /// its tools.
+    pub fn deny_tools(&mut self, reason: impl Into<String>) {
+        self.deny_tools = Some(reason.into());
+    }
+
+    /// The usage the session's turns reported so far: the tokens from the
+    /// session usage extension and the session's cumulative cost.
+    pub fn usage(&self) -> Usage {
+        Usage {
+            tokens: self.usage.tokens,
+            cost:   self.cost,
+        }
     }
 
     /// Bind the tool hooks this node configured. Warns about what each
@@ -245,10 +280,7 @@ impl Client {
     /// The stage's ACP metrics: the turns, the usage the session usage
     /// extension reported, and the last context window report.
     pub fn metrics(&self, turns: u64) -> BTreeMap<SmolStr, Value> {
-        let usage = Usage {
-            tokens: self.usage.tokens,
-            cost:   self.cost,
-        };
+        let usage = self.usage();
         let mut metrics = BTreeMap::from([
             ("acp.turns".into(), Value::from(turns)),
             ("acp.usage".into(), json!(usage)),
@@ -423,18 +455,38 @@ impl Client {
         call.asked = true;
         let call = call.clone();
         let hooks = self.hooks.clone();
-        let blocked = match &hooks {
-            Some(hooks) => hooks.pre_tool(&call, &self.logs).await,
-            None => None,
+        let blocked = if let Some(reason) = self.deny_tools.clone() {
+            if !self.denied_once {
+                self.denied_once = true;
+                let _ = self
+                    .logs
+                    .send(StepEvent::Log {
+                        stream: LogStream::Stderr,
+                        line:   format!(
+                            "this stage runs no tools: every permission request is rejected; \
+                             the ACP agent owns its tools and may run those it never asks \
+                             about ({reason})"
+                        ),
+                    })
+                    .await;
+            }
+            Some(reason)
+        } else {
+            match &hooks {
+                Some(hooks) => hooks.pre_tool(&call, &self.logs).await,
+                None => None,
+            }
         };
         let chosen = if let Some(reason) = &blocked {
-            let _ = self
-                .logs
-                .send(StepEvent::Log {
-                    stream: LogStream::Stderr,
-                    line:   format!("pre_tool_use hook blocked a permission request: {reason}"),
-                })
-                .await;
+            if self.deny_tools.is_none() {
+                let _ = self
+                    .logs
+                    .send(StepEvent::Log {
+                        stream: LogStream::Stderr,
+                        line:   format!("pre_tool_use hook blocked a permission request: {reason}"),
+                    })
+                    .await;
+            }
             pick("reject_once").or_else(|| pick("reject_always"))
         } else {
             let allow_always = hooks.as_ref().is_none_or(|hooks| !hooks.has_pre());
@@ -638,11 +690,17 @@ impl Client {
         }
     }
 
-    /// `initialize` then `session/new` in `cwd`. An agent that answers
-    /// `session/new` with `auth_required` is authenticated with the API-key
-    /// method it advertised (the key is in its environment), then asked
-    /// again.
+    /// `initialize` then `session/new` in `cwd`, with no MCP servers: a
+    /// hook's session.
     pub async fn open_session(&mut self, cwd: &str) -> Result<(), AcpError> {
+        self.initialize().await?;
+        self.new_session(cwd, Vec::new()).await.map(|_| ())
+    }
+
+    /// `initialize`: the protocol version, the client's capabilities (no
+    /// file system), and what the agent answers: its `authMethods` and the
+    /// MCP transports it takes beyond stdio, which it returns.
+    pub async fn initialize(&mut self) -> Result<McpSupport, AcpError> {
         let mut scratch = Turn::default();
         let id = self
             .request("initialize", json!({
@@ -656,7 +714,40 @@ impl Client {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let new_session = json!({ "cwd": cwd, "mcpServers": [] });
+        self.mcp_support = McpSupport::from_initialize(&initialized);
+        Ok(self.mcp_support)
+    }
+
+    /// `session/new` in `cwd`, after [`Self::initialize`], offering the
+    /// `servers` the agent takes: every stdio server, and an http or sse one
+    /// only when the agent advertised that transport. The report names what
+    /// was offered and what was dropped, and why. An agent that answers
+    /// `session/new` with `auth_required` is authenticated with the API-key
+    /// method it advertised (the key is in its environment), then asked
+    /// again.
+    pub async fn new_session(
+        &mut self,
+        cwd: &str,
+        servers: Vec<AcpMcpServer>,
+    ) -> Result<McpReport, AcpError> {
+        let mut scratch = Turn::default();
+        let mut report = McpReport::default();
+        let mut offered = Vec::with_capacity(servers.len());
+        for server in servers {
+            if let Some(reason) = self.mcp_support.refuses(&server) {
+                report
+                    .dropped
+                    .push(McpDrop::new(server.name(), server.transport(), reason));
+            } else {
+                report
+                    .offered
+                    .push((server.name().to_owned(), server.transport().to_owned()));
+                offered.push(server.to_wire());
+            }
+        }
+        // The params carry the servers' values (a header, an env value):
+        // they go to the agent's stdin and are never recorded.
+        let new_session = json!({ "cwd": cwd, "mcpServers": offered });
         let id = self.request("session/new", new_session.clone()).await?;
         let result = match self.response(id, "session/new", &mut scratch).await {
             Err(AcpError::Rejected {
@@ -695,7 +786,7 @@ impl Client {
             .and_then(Value::as_str)
             .ok_or_else(|| AcpError::Protocol("`session/new` returned no sessionId".into()))?;
         self.session_id = Some(session.to_string());
-        Ok(())
+        Ok(report)
     }
 
     /// One prompt turn. `control` delivers steering (`Deliver` text is queued

@@ -2413,7 +2413,14 @@ fn acp_graph_defaults_follow_the_effective_backend() {
             inherits.then_some(&json!({"command": "shared-agent"})),
             "{graph_attrs}; {node_attrs}"
         );
-        for name in ["start", "p", "c", "exit"] {
+        // A prompt node follows the graph's backend as an agent node does.
+        let prompt_inherits = graph_attrs.contains(r#"backend="acp""#);
+        assert_eq!(
+            node(&graph, "p").step.config.get("acp"),
+            prompt_inherits.then_some(&json!({"command": "shared-agent"})),
+            "p: {graph_attrs}; {node_attrs}"
+        );
+        for name in ["start", "c", "exit"] {
             assert!(
                 node(&graph, name).step.config.get("acp").is_none(),
                 "{name}"
@@ -2443,6 +2450,84 @@ fn api_nodes_cannot_name_an_acp_agent() {
         assert_eq!(errors[0].code, "attractor.backend_options");
         assert!(errors[0].hint.is_some(), "{node_attrs}");
     }
+}
+
+/// Prompt nodes and prompted fan-ins run on ACP as agent nodes do: the
+/// node's or the graph's `backend="acp"` reaches them with the agent the
+/// node or the graph names, the API-only attributes are refused on them, an
+/// API prompt cannot name an agent, and a prompt on ACP hands its timeout to
+/// the turn.
+#[test]
+fn prompt_nodes_and_prompted_fan_ins_lower_onto_acp() {
+    let g = lower_ok(&dot(r#"
+        graph [backend="acp", acp.command="agent --acp"]
+        p [shape=tab, prompt="x"]
+        fork [shape=component]
+        a [shape=parallelogram, script="true"]
+        b [shape=parallelogram, script="true"]
+        merge [shape=tripleoctagon, prompt="combine", timeout="30s"]
+        q [shape=tab, prompt="y", acp.config="{\"command\":\"other\"}"]
+        start -> p -> fork
+        fork -> a
+        fork -> b
+        a -> merge
+        b -> merge
+        merge -> q -> exit
+    "#));
+    for name in ["p", "merge"] {
+        let node = node(&g, name);
+        assert_eq!(node.step.config["backend"], json!("acp"), "{name}");
+        assert_eq!(
+            node.step.config["acp"],
+            json!({ "command": "agent --acp" }),
+            "{name}"
+        );
+        assert_eq!(
+            node.budget.timeout_policy,
+            TimeoutPolicy::HandlerManaged,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        node(&g, "q").step.config["acp"],
+        json!({ "config": { "command": "other" } })
+    );
+    let d = diagnostic_with(
+        &dot(r#"
+        p [shape=tab, prompt="x", backend="acp", acp.command="agent", model="m"]
+        start -> p -> exit
+    "#),
+        "attractor.acp_api_only_attributes",
+    )
+    .expect("refused");
+    assert!(d.is_error());
+    let d = diagnostic_with(
+        &dot(r#"
+        p [shape=tab, prompt="x", acp.command="agent"]
+        start -> p -> exit
+    "#),
+        "attractor.backend_options",
+    )
+    .expect("refused");
+    assert!(d.is_error());
+    // On the API a prompted fan-in's deadline stays the driver's.
+    let g = lower_ok(&dot(r#"
+        fork [shape=component]
+        a [shape=parallelogram, script="true"]
+        b [shape=parallelogram, script="true"]
+        merge [shape=tripleoctagon, prompt="combine", model="m"]
+        start -> fork
+        fork -> a
+        fork -> b
+        a -> merge
+        b -> merge
+        merge -> exit
+    "#));
+    assert!(node(&g, "merge").step.config.get("backend").is_none());
+    assert_eq!(
+        node(&g, "merge").budget.timeout_policy,
+        TimeoutPolicy::ExecutorEnforced
+    );
 }
 
 /// Fabro's `backend_valid`, the ACP clauses.
@@ -2585,7 +2670,8 @@ fn covered_fabro_rules_raise_their_petri_codes() {
     "#),
         "attractor.for_each.template_edges"
     ));
-    // backend_valid: an unknown backend, ACP on a prompt node, both ACP
+    // backend_valid: an unknown backend, ACP with no agent (a prompt node
+    // runs on ACP too, so it needs one as an agent node does), both ACP
     // spellings at once
     assert!(has_code(
         &dot(r#"a [prompt="x", backend="cli"] start -> a -> exit"#),
@@ -2593,7 +2679,7 @@ fn covered_fabro_rules_raise_their_petri_codes() {
     ));
     assert!(has_code(
         &dot(r#"p [shape=tab, prompt="x", backend="acp"] start -> p -> exit"#),
-        "attractor.prompt_backend"
+        "attractor.acp_requires_command"
     ));
     assert!(has_code(
         &dot(

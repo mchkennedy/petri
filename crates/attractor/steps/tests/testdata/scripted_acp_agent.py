@@ -16,6 +16,15 @@
 #   auth             `session/new` is refused with `auth_required` until the
 #                    client authenticates with the advertised API-key
 #                    method; then a plain text turn.
+#   replies          every prompt turn answers the next text of
+#                    ACP_REPLIES (a JSON list; the last one repeats), with
+#                    usage of 10 input and 5 output tokens, and the session
+#                    stays open for the next prompt (a repair turn). With
+#                    ACP_ASK_PERMISSION set, the first turn asks permission
+#                    for an `edit` tool call first and records the answer.
+#                    ACP_REPLIES_BY_PROMPT (a JSON object) answers a prompt
+#                    containing one of its keys with that key's text first,
+#                    for runs whose agents are separate processes.
 #
 # Records, each written when the variable is set:
 #   ACP_PERMISSION          the `result` of the permission answer, as JSON
@@ -23,6 +32,15 @@
 #   ACP_ENV_RECORD          the agent's values of ACP_ENV_RECORD_KEYS, as JSON
 #   ACP_SESSION_NEW_PARAMS  the `session/new` params, as JSON
 #   ACP_WRITE_PATH          the file the edit tool writes (default hello.txt)
+#   ACP_PROMPTS_RECORD      every prompt's text, one JSON string per line
+#
+# With ACP_ECHO_SESSION_NEW set, the agent also prints the `session/new`
+# params on its stderr, as an agent that logs its configuration would:
+# Petri masks the secrets in them.
+#
+# ACP_MCP_CAPABILITIES (a JSON object, such as {"http": true}) is what
+# `initialize` advertises as `agentCapabilities.mcpCapabilities`; unset, the
+# agent advertises none (stdio only).
 import json
 import os
 import sys
@@ -165,6 +183,61 @@ def tools_turn(message):
     })
 
 
+replies_sent = 0
+
+
+def replies_turn(message):
+    global replies_sent
+    prompt = message.get("params", {}).get("prompt", [])
+    text = "".join(block.get("text", "") for block in prompt if isinstance(block, dict))
+    if os.environ.get("ACP_PROMPTS_RECORD"):
+        with open(os.environ["ACP_PROMPTS_RECORD"], "a", encoding="utf-8") as file:
+            file.write(json.dumps(text) + "\n")
+    if replies_sent == 0 and os.environ.get("ACP_ASK_PERMISSION"):
+        update({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "title": "Write hello.txt",
+            "kind": "edit",
+            "status": "pending",
+        })
+        send({
+            "jsonrpc": "2.0",
+            "id": "permission-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {"toolCallId": "call-1", "title": "Write hello.txt", "kind": "edit"},
+                "options": [
+                    {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "always", "name": "Allow always", "kind": "allow_always"},
+                    {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                ],
+            },
+        })
+        answer = json.loads(sys.stdin.readline())
+        record("ACP_PERMISSION", json.dumps(answer.get("result", {}), separators=(",", ":")))
+        update({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "status": "failed",
+            "rawOutput": "permission denied",
+        })
+    replies = json.loads(os.environ.get("ACP_REPLIES", '["ok"]'))
+    reply = replies[min(replies_sent, len(replies) - 1)]
+    by_prompt = json.loads(os.environ.get("ACP_REPLIES_BY_PROMPT", "{}"))
+    for key, text_reply in by_prompt.items():
+        if key in text:
+            reply = text_reply
+            break
+    replies_sent += 1
+    text_chunk("agent_message_chunk", reply)
+    respond(message, {
+        "stopReason": "end_turn",
+        "usage": {"totalTokens": 15, "inputTokens": 10, "outputTokens": 5},
+    })
+
+
 def plain_turn(message):
     for text in ["hello ", "from acp"]:
         text_chunk("agent_message_chunk", text)
@@ -178,6 +251,10 @@ for line in sys.stdin:
     method = message.get("method")
     if method == "initialize":
         result = {"protocolVersion": 1, "agentCapabilities": {}}
+        if os.environ.get("ACP_MCP_CAPABILITIES"):
+            result["agentCapabilities"]["mcpCapabilities"] = json.loads(
+                os.environ["ACP_MCP_CAPABILITIES"]
+            )
         if mode == "auth":
             result["authMethods"] = [
                 {"id": "login", "name": "Log in"},
@@ -202,6 +279,8 @@ for line in sys.stdin:
             })
     elif method == "session/new":
         record("ACP_SESSION_NEW_PARAMS", json.dumps(message.get("params", {}), separators=(",", ":")))
+        if os.environ.get("ACP_ECHO_SESSION_NEW"):
+            print(json.dumps(message.get("params", {})), file=sys.stderr, flush=True)
         if mode == "auth" and not authenticated:
             send({
                 "jsonrpc": "2.0",
@@ -211,6 +290,9 @@ for line in sys.stdin:
             continue
         respond(message, {"sessionId": session_id})
     elif method == "session/prompt":
+        if mode == "replies":
+            replies_turn(message)
+            continue
         if mode == "tools":
             tools_turn(message)
         else:

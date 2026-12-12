@@ -10,6 +10,7 @@ use std::time::Duration;
 use std::{env, fs, process};
 
 use frontend::{CompileInputs, Frontend};
+use frontend_attractor::hooks;
 use frontend_attractor::kinds::COMMAND_KIND;
 use frontend_fabro::{Fabro, SETTINGS_HOOKS_VAR, load};
 use serde_json::json;
@@ -1697,4 +1698,440 @@ fn run_agent_permissions_layer_like_the_model_settings() {
         &CompileInputs::new(),
     );
     assert!(lowered.graph.is_none(), "an invalid lower layer is refused");
+}
+
+/// `[run.agent] backend` and `[run.agent.acp]` lowered from the host's
+/// settings layer alone.
+#[expect(
+    clippy::print_stderr,
+    reason = "a graph that failed to lower explains itself in the test output"
+)]
+fn with_settings(source: &str, settings: &str) -> frontend::Lowered {
+    let lowered = load(
+        "wf/workflow.fabro",
+        source,
+        &files(&[]),
+        &CompileInputs::new().with_var(SETTINGS_HOOKS_VAR, settings.to_owned()),
+    );
+    for d in lowered.diagnostics.iter() {
+        eprintln!("{d}");
+    }
+    lowered
+}
+
+const ACP_DEFAULT: &str =
+    "[run.agent]\nbackend = 'acp'\n\n[run.agent.acp]\ncommand = 'agent --acp'\n";
+
+/// The settings default reaches every LLM use: agent nodes, prompt nodes
+/// and prompted fan-ins run on its agent, with the ACP timeout policy; a
+/// command node is untouched.
+#[test]
+fn the_settings_backend_default_reaches_every_llm_node() {
+    let source = dot(r#"
+        a [prompt="work"]
+        p [shape=tab, prompt="judge"]
+        fork [shape=component]
+        b [shape=parallelogram, script="true"]
+        c [shape=parallelogram, script="true"]
+        merge [shape=tripleoctagon, prompt="combine", timeout="30s"]
+        start -> a -> p -> fork
+        fork -> b
+        fork -> c
+        b -> merge
+        c -> merge
+        merge -> exit
+    "#);
+    let lowered = with_settings(&source, ACP_DEFAULT);
+    let extensions = lowered
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "fabro.petri_extension")
+        .count();
+    assert_eq!(extensions, 2, "backend and acp each warn");
+    let graph = lowered.graph.expect("lowers");
+    for name in ["a", "p", "merge"] {
+        let config = &node(&graph, name).step.config;
+        assert_eq!(config["backend"], "acp", "{name}");
+        assert_eq!(config["acp"], json!({ "command": "agent --acp" }), "{name}");
+        assert_eq!(
+            node(&graph, name).budget.timeout_policy,
+            ir::TimeoutPolicy::HandlerManaged,
+            "{name}"
+        );
+    }
+    assert!(node(&graph, "b").step.config.get("backend").is_none());
+
+    // `config` spells the agent as a stdio server.
+    let graph = with_settings(
+        &source,
+        "[run.agent]\nbackend = 'acp'\n\n[run.agent.acp.config]\ncommand = 'agent'\nargs = ['--acp']\n",
+    )
+    .graph
+    .expect("lowers");
+    assert_eq!(
+        node(&graph, "a").step.config["acp"],
+        json!({ "config": { "command": "agent", "args": ["--acp"] } })
+    );
+
+    // Fabro's `read_only_mode` (Ask Fabro's session mode) is accepted and
+    // does not reach the steps.
+    let graph = with_settings(
+        &source,
+        "[run.agent]\nbackend = 'acp'\n\n[run.agent.acp]\ncommand = 'agent --acp'\nread_only_mode = 'plan'\n",
+    )
+    .graph
+    .expect("lowers");
+    assert_eq!(
+        node(&graph, "a").step.config["acp"],
+        json!({ "command": "agent --acp" })
+    );
+
+    // Fabro's `fabro_mcp` (how it offers its run tools) is accepted in
+    // each of its values and does not reach the steps either.
+    for mode in ["auto", "http", "stdio", "off"] {
+        let graph = with_settings(
+            &source,
+            &format!(
+                "[run.agent]\nbackend = 'acp'\n\n[run.agent.acp]\ncommand = 'agent \
+                 --acp'\nread_only_mode = 'plan'\nfabro_mcp = '{mode}'\n"
+            ),
+        )
+        .graph
+        .expect("lowers");
+        assert_eq!(
+            node(&graph, "a").step.config["acp"],
+            json!({ "command": "agent --acp" }),
+            "{mode}"
+        );
+    }
+
+    // An API default, or none, leaves every node on the API.
+    for settings in ["[run.agent]\nbackend = 'api'\n", ""] {
+        let graph = with_settings(&source, settings).graph.expect("lowers");
+        let config = &node(&graph, "p").step.config;
+        assert!(
+            config.get("backend").is_none_or(|b| b == "api"),
+            "{settings}: {config}"
+        );
+        assert!(config.get("acp").is_none(), "{settings}");
+    }
+}
+
+/// Precedence, lowest first: the settings layers (host, project,
+/// `workflow.toml`), the graph's `backend`, a stylesheet rule, the node's
+/// attribute; the agent falls back to `[run.agent.acp]` below the graph's and
+/// the node's `acp.*`.
+#[test]
+fn the_settings_backend_default_is_below_the_graph_stylesheet_and_node() {
+    let backend = |workflow: Option<&str>, project: Option<&str>, host: Option<&str>| {
+        let source = dot(r#"a [prompt="work"] start -> a -> exit"#);
+        let layer = |v: &str| {
+            format!("[run.agent]\nbackend = '{v}'\n\n[run.agent.acp]\ncommand = 'agent'\n")
+        };
+        let workflow = workflow.map(layer);
+        let project = project.map(layer);
+        let mut pairs = Vec::new();
+        if let Some(text) = &workflow {
+            pairs.push(("wf/workflow.toml", text.as_str()));
+        }
+        if let Some(text) = &project {
+            pairs.push((".fabro/project.toml", text.as_str()));
+        }
+        let mut inputs = CompileInputs::new();
+        if let Some(v) = host {
+            inputs = inputs.with_var(SETTINGS_HOOKS_VAR, layer(v));
+        }
+        let graph = load("wf/workflow.fabro", &source, &files(&pairs), &inputs)
+            .graph
+            .expect("lowers");
+        node(&graph, "a").step.config["backend"].clone()
+    };
+    assert_eq!(backend(None, None, Some("acp")), json!("acp"));
+    assert_eq!(backend(None, Some("api"), Some("acp")), json!("api"));
+    assert_eq!(backend(Some("acp"), Some("api"), Some("api")), json!("acp"));
+
+    for (attrs, expected) in [
+        (r#"graph [backend="api"] a [prompt="w"]"#, "api"),
+        (
+            r##"graph [model_stylesheet="#a { backend: api; }"] a [prompt="w"]"##,
+            "api",
+        ),
+        (r#"a [prompt="w", backend="api"]"#, "api"),
+        (r#"a [prompt="w"]"#, "acp"),
+    ] {
+        let graph = with_settings(&dot(&format!("{attrs} start -> a -> exit")), ACP_DEFAULT)
+            .graph
+            .unwrap_or_else(|| panic!("{attrs} lowers"));
+        assert_eq!(
+            node(&graph, "a").step.config["backend"],
+            expected,
+            "{attrs}"
+        );
+    }
+
+    // The node's agent, then the graph's, then the settings'.
+    let graph = with_settings(
+        &dot(r#"
+            graph [acp.command="graph-agent"]
+            a [prompt="w"]
+            b [prompt="w", acp.command="node-agent"]
+            start -> a -> b -> exit
+        "#),
+        ACP_DEFAULT,
+    )
+    .graph
+    .expect("lowers");
+    assert_eq!(
+        node(&graph, "a").step.config["acp"],
+        json!({ "command": "graph-agent" })
+    );
+    assert_eq!(
+        node(&graph, "b").step.config["acp"],
+        json!({ "command": "node-agent" })
+    );
+    // A node on ACP by its own attribute takes the settings' agent too.
+    let graph = with_settings(
+        &dot(r#"a [prompt="w", backend="acp"] start -> a -> exit"#),
+        "[run.agent.acp]\ncommand = 'agent --acp'\n",
+    )
+    .graph
+    .expect("lowers");
+    assert_eq!(
+        node(&graph, "a").step.config["acp"],
+        json!({ "command": "agent --acp" })
+    );
+
+    // A layer that sets only Fabro's own `[run.agent.acp]` keys names no
+    // agent: the agent comes from the layer below it, or from the node.
+    let source = dot(r#"a [prompt="w"] start -> a -> exit"#);
+    let workflow = files(&[(
+        "wf/workflow.toml",
+        "[run.agent.acp]\nfabro_mcp = 'stdio'\nread_only_mode = 'plan'\n",
+    )]);
+    let graph = load(
+        "wf/workflow.fabro",
+        &source,
+        &workflow,
+        &CompileInputs::new().with_var(SETTINGS_HOOKS_VAR, ACP_DEFAULT.to_owned()),
+    )
+    .graph
+    .expect("lowers");
+    assert_eq!(
+        node(&graph, "a").step.config["acp"],
+        json!({ "command": "agent --acp" })
+    );
+    let graph = with_settings(
+        &dot(r#"a [prompt="w", acp.command="node-agent"] start -> a -> exit"#),
+        "[run.agent]\nbackend = 'acp'\n\n[run.agent.acp]\nfabro_mcp = 'off'\n",
+    )
+    .graph
+    .expect("lowers");
+    assert_eq!(
+        node(&graph, "a").step.config["acp"],
+        json!({ "command": "node-agent" })
+    );
+}
+
+/// A node on ACP only by the settings default was written for any backend:
+/// its API-only attributes warn and are dropped, where a node that names ACP
+/// itself is refused for them. Restricted permissions stay an error, with a
+/// hint that the node can choose the API.
+#[test]
+fn a_defaulted_acp_softens_api_only_attributes_but_not_permissions() {
+    let source = dot(r#"
+        a [prompt="w", model="m", provider="anthropic", reasoning_effort="high", speed="fast", max_tokens="100"]
+        p [shape=tab, prompt="j", model="m"]
+        start -> a -> p -> exit
+    "#);
+    let lowered = with_settings(&source, ACP_DEFAULT);
+    let warnings: Vec<_> = lowered
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "attractor.acp_default_ignores_attributes")
+        .collect();
+    assert_eq!(warnings.len(), 2, "{:?}", lowered.diagnostics);
+    assert!(warnings.iter().all(|d| !d.is_error()));
+    assert!(
+        warnings[0].message.contains("`model`"),
+        "{}",
+        warnings[0].message
+    );
+    let graph = lowered.graph.expect("a defaulted ACP lowers");
+    for name in ["a", "p"] {
+        let config = &node(&graph, name).step.config;
+        assert_eq!(config["backend"], "acp");
+        for key in [
+            "model",
+            "provider",
+            "reasoning_effort",
+            "speed",
+            "max_tokens",
+        ] {
+            assert!(config.get(key).is_none(), "{name} keeps `{key}`: {config}");
+        }
+    }
+
+    // Named by the node, the graph or a stylesheet, it is still refused.
+    for attrs in [
+        r#"a [prompt="w", backend="acp", model="m"]"#,
+        r#"graph [backend="acp"] a [prompt="w", model="m"]"#,
+    ] {
+        let lowered = with_settings(&dot(&format!("{attrs} start -> a -> exit")), ACP_DEFAULT);
+        assert!(lowered.graph.is_none(), "{attrs}");
+        assert!(
+            lowered
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "attractor.acp_api_only_attributes" && d.is_error()),
+            "{attrs}"
+        );
+    }
+
+    // A model the stylesheet wrote is ignored under any ACP, as before.
+    let graph = with_settings(
+        &dot(r#"graph [model_stylesheet="* { model: m; }"] a [prompt="w"] start -> a -> exit"#),
+        ACP_DEFAULT,
+    )
+    .graph
+    .expect("lowers");
+    assert_eq!(node(&graph, "a").step.config["backend"], "acp");
+
+    let lowered = with_settings(
+        &dot(r#"a [prompt="w", permissions="read-only"] start -> a -> exit"#),
+        ACP_DEFAULT,
+    );
+    assert!(lowered.graph.is_none());
+    let error = lowered
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "attractor.permissions_backend")
+        .expect("refused");
+    assert!(error.is_error());
+    let hint = error.hint.as_deref().unwrap_or_default();
+    assert!(
+        hint.contains(r#"backend=\"api\""#) || hint.contains(r#"backend="api""#),
+        "{hint}"
+    );
+    let graph = with_settings(
+        &dot(r#"a [prompt="w", permissions="read-only", backend="api"] start -> a -> exit"#),
+        ACP_DEFAULT,
+    )
+    .graph
+    .expect("the node chose the API");
+    assert_eq!(node(&graph, "a").step.config["permissions"], "read-only");
+}
+
+/// A default with no agent anywhere is the missing-command error; a value
+/// that is not a backend, or an agent table that names none, is refused.
+#[test]
+fn a_settings_backend_default_is_validated() {
+    let source = dot(r#"a [prompt="w"] start -> a -> exit"#);
+    let lowered = with_settings(&source, "[run.agent]\nbackend = 'acp'\n");
+    assert!(lowered.graph.is_none());
+    let error = lowered
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "attractor.acp_requires_command")
+        .expect("refused");
+    assert!(
+        error
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("[run.agent.acp]")),
+        "{error:?}"
+    );
+    for bad in [
+        "[run.agent]\nbackend = 'cli'\n",
+        "[run.agent]\nbackend = true\n",
+        "[run.agent.acp]\nargs = ['x']\n",
+        "[run.agent.acp]\ncommand = ''\n",
+        "[run.agent.acp]\ncommand = 'a'\nconfig = { command = 'b' }\n",
+        "[run.agent.acp.config]\nargs = ['x']\n",
+        "[run.agent.acp]\ncommand = 'a'\nread_only_mode = true\n",
+        "[run.agent.acp]\ncommand = 'a'\nfabro_mcp = 'always'\n",
+        "[run.agent.acp]\ncommand = 'a'\nfabro_mcp = true\n",
+        "[run.agent.acp]\ncommand = 'a'\nmode = 'plan'\n",
+    ] {
+        assert!(with_settings(&source, bad).graph.is_none(), "{bad}");
+    }
+    let bad_workflow = files(&[("wf/workflow.toml", "[run.agent]\nbackend = 'acpx'\n")]);
+    assert!(
+        load(
+            "wf/workflow.fabro",
+            &source,
+            &bad_workflow,
+            &CompileInputs::new()
+        )
+        .graph
+        .is_none()
+    );
+}
+
+/// The default reaches prompt and agent hooks that name no backend; a hook
+/// that names its own keeps it, and one that names an agent on the API is
+/// refused.
+#[test]
+fn the_settings_backend_default_reaches_prompt_and_agent_hooks() {
+    let source = dot(r#"a [shape=parallelogram, script="true"] start -> a -> exit"#);
+    let settings = format!(
+        "{ACP_DEFAULT}
+[[run.hooks]]
+name = 'judge'
+event = 'stage_start'
+prompt = 'ok?'
+
+[[run.hooks]]
+name = 'verify'
+event = 'stage_start'
+agent = 'enabled'
+prompt = 'check'
+acp = {{ command = 'own-agent' }}
+
+[[run.hooks]]
+name = 'api'
+event = 'stage_start'
+prompt = 'ok?'
+backend = 'api'
+
+[[run.hooks]]
+name = 'script'
+event = 'stage_start'
+script = 'true'
+"
+    );
+    let graph = with_settings(&source, &settings).graph.expect("lowers");
+    let hooks = &graph.params[hooks::PARAM];
+    let hook = |name: &str| {
+        hooks
+            .as_array()
+            .expect("hooks")
+            .iter()
+            .find(|h| h["name"] == name)
+            .unwrap_or_else(|| panic!("hook `{name}`"))
+            .clone()
+    };
+    let judge = hook("judge");
+    assert_eq!(judge["backend"], "acp", "{judge}");
+    assert_eq!(judge["acp"], json!({ "command": "agent --acp" }), "{judge}");
+    let verify = hook("verify");
+    assert_eq!(verify["backend"], "acp", "{verify}");
+    assert_eq!(verify["acp"], json!({ "command": "own-agent" }), "{verify}");
+    let api = hook("api");
+    assert_eq!(api["backend"], "api", "{api}");
+    assert!(api.get("acp").is_none(), "{api}");
+    assert!(hook("script").get("backend").is_none());
+
+    let lowered = with_settings(
+        &source,
+        "[[run.hooks]]\nname = 'judge'\nevent = 'stage_start'\nprompt = 'ok?'\nacp = { command = 'a' }\n",
+    );
+    assert!(lowered.graph.is_none());
+    assert!(
+        lowered
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "fabro.hooks.backend" && d.message.contains("judge")),
+        "{:?}",
+        lowered.diagnostics
+    );
 }

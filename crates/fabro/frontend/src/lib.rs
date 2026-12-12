@@ -20,6 +20,7 @@
 //! (`crates/attractor/FORMAT.md`). `crates/fabro/FORMAT.md` says how each
 //! file section lowers.
 
+mod agent_backend;
 mod agent_permissions;
 pub mod fallbacks;
 pub mod hooks;
@@ -30,6 +31,7 @@ mod skills;
 pub mod workflow_toml;
 
 use std::collections::BTreeMap;
+use std::mem;
 use std::path::{Component, Path, PathBuf};
 
 use frontend::{
@@ -70,7 +72,14 @@ pub fn load(file: &str, text: &str, files: &dyn FileSource, inputs: &CompileInpu
     settings.launch = LaunchModel::from_inputs(inputs);
     settings.launch.fill_defaults(&mut settings.run.model);
     settings.run.model_override = settings.launch.model_override();
+    settings.run.agent = agent_backend::resolve(
+        files,
+        inputs,
+        mem::take(&mut settings.agent_backend),
+        &mut diags,
+    );
     settings.run.hooks = hooks::load(files, inputs, settings.hooks_text.as_ref(), &mut diags);
+    agent_backend::apply_to_hooks(&settings.run.agent, &mut settings.run.hooks, &mut diags);
     settings.run.mcps = mcps::load(
         files,
         inputs,

@@ -1,6 +1,6 @@
 //! `attractor/prompt`: Fabro's prompt node (`tab`), and a fan-in with a
-//! `prompt`. One model call through the application's `lithos-llm` client,
-//! with no agent tools and no coding-agent loop. Petri owns the prompt
+//! `prompt`. On the API, one model call through the application's `lithos-llm`
+//! client, with no agent tools and no coding-agent loop. Petri owns the prompt
 //! assembly, the output contract, the repair turns and the result mapping;
 //! `lithos-llm` owns the provider transport.
 //!
@@ -23,6 +23,13 @@
 //! model error re-sends the same messages on the next configured route,
 //! and the repair turns stay on that plan.
 //!
+//! On `backend="acp"` the same stage runs as one ACP agent session in the
+//! node's scope instead ([`crate::acp`]): the assembled prompt is the first
+//! turn and each repair turn a further prompt in the same session. The
+//! session is tool-free (every permission request is rejected), runs no
+//! fallback plan, asks for no response format and reads no project memory
+//! (the agent loads its own); its usage is the prompt's.
+//!
 //! The step emits two `StepEvent::Custom` payloads a host can map onto
 //! Fabro's `stage.prompt` and `prompt.completed` events, each with a stable
 //! `kind`: [`PROMPT_EVENT`] before the first model call carries the rendered
@@ -33,6 +40,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use frontend_attractor::Policy;
@@ -40,7 +48,7 @@ use frontend_attractor::kinds::{PROMPT_KIND, StageOutcome};
 use ir::{Control, LogStream, Metrics, Outcome, StepEvent, StepKindId, Value};
 use lithos_llm::types::{Message, Request, Response, ResponseFormat, Role, Usage};
 use lithos_llm::{Client, Error};
-use pebble_coding_agent::{MemoryDiscovery, ProjectMemory};
+use pebble_coding_agent::{MemoryDiscovery, ProjectMemory, ShutdownReason};
 use serde::Deserialize;
 use serde_json::json;
 use smol_str::SmolStr;
@@ -48,11 +56,12 @@ use steps::{Step, StepCtx};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::AgentBackend;
-use crate::agent::backend::AgentError;
+use crate::acp::{self, AgentCommand, EnvValue};
+use crate::agent::backend::{AgentError, Prompt as AgentPrompt, Session, open_acp, spawn_acp};
+use crate::agent::{self, AgentBackend};
 use crate::blobs::{self, OutputStore};
 use crate::contract::{Contract, Parsed, repair_message, validate};
-use crate::fallback::{self, FrozenPlan, ModelFailure, StageRequest};
+use crate::fallback::{self, FrozenPlan, ModelFailure, Plan, StageRequest};
 use crate::fidelity::{self, Fidelity, Incoming, Preamble, StageInfo, ThreadConfig};
 use crate::outcome::{ExplicitRoutes, Stage};
 use crate::parallel::{BRANCH_COUNT_KEY, RESULTS_KEY, parallel_complete, strip_placeholders};
@@ -77,10 +86,18 @@ pub const COMPLETED_EVENT: &str = "attractor.prompt.completed";
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptConfig {
-    /// A prompt node is API-only; the lowering leaves `backend` out unless a
-    /// node names one, so the default here is the only one it can run on.
+    /// The API (the default) or an ACP agent: the lowering writes `backend`
+    /// when the node, the stylesheet, the graph or the run settings name one.
     #[serde(default = "api_backend")]
     pub backend:              AgentBackend,
+    /// The ACP agent (`{command}` or `{config}`) of a prompt on
+    /// `backend="acp"`.
+    #[serde(default)]
+    pub acp:                  Option<Value>,
+    /// The workflow environment's secret references, resolved when the ACP
+    /// agent starts.
+    #[serde(default)]
+    pub env:                  BTreeMap<String, EnvValue>,
     pub label:                String,
     pub node:                 String,
     #[serde(default)]
@@ -179,6 +196,16 @@ fn default_true() -> bool {
 pub struct PromptStep;
 
 impl PromptConfig {
+    /// The ACP agent this prompt runs on, else `PETRI_ACP_COMMAND`.
+    fn command(&self) -> Result<AgentCommand, String> {
+        agent::acp_command(
+            &self.node,
+            self.acp.as_ref(),
+            &self.env,
+            agent::default_command().as_deref(),
+        )
+    }
+
     /// The model selector `lithos-llm` resolves: `provider/model` when a
     /// provider qualifies the model.
     fn selector(&self) -> Result<String, String> {
@@ -281,38 +308,44 @@ impl Step for PromptStep {
                 .with_retries(on_retries_exhausted, final_attempt)
                 .into_outcome(&config.node)
         };
-        if config.backend == AgentBackend::Acp {
-            return fail(
-                "backend=\"acp\" is only valid on agent nodes; prompt nodes are API-only".into(),
-                "bad_config",
-            );
-        }
-        let Some(client) = ctx.capability::<PebbleClient>() else {
-            return fail(
-                "a prompt node requires the application's model client (PebbleClient capability)"
-                    .into(),
-                "pebble_unconfigured",
-            );
-        };
         let contract = match Contract::from_config(config.output_schema.as_ref()) {
             Ok(contract) => contract,
             Err(message) => return fail(message, "bad_config"),
         };
-        // A provider with no model (`--provider` alone, or a bare
-        // `default_provider`) runs the provider's default model.
-        if let Err(message) = fallback::fill_provider_default(
-            &client.0,
-            &mut config.model,
-            config.provider.as_deref(),
-        ) {
-            return fail(
-                format!("prompt node `{}`: {message}", config.node),
-                "bad_config",
-            );
-        }
-        let selector = match config.selector() {
-            Ok(selector) => selector,
-            Err(message) => return fail(message, "bad_config"),
+        // The backend's own setup: the model client and the selector on the
+        // API, the agent's command on ACP. Neither runs anything yet.
+        let mut backend = match config.backend {
+            AgentBackend::Api => {
+                let Some(client) = ctx.capability::<PebbleClient>() else {
+                    return fail(
+                        "a prompt node requires the application's model client (PebbleClient \
+                         capability)"
+                            .into(),
+                        "pebble_unconfigured",
+                    );
+                };
+                // A provider with no model (`--provider` alone, or a bare
+                // `default_provider`) runs the provider's default model.
+                if let Err(message) = fallback::fill_provider_default(
+                    &client.0,
+                    &mut config.model,
+                    config.provider.as_deref(),
+                ) {
+                    return fail(
+                        format!("prompt node `{}`: {message}", config.node),
+                        "bad_config",
+                    );
+                }
+                let selector = match config.selector() {
+                    Ok(selector) => selector,
+                    Err(message) => return fail(message, "bad_config"),
+                };
+                Backend::Api { client, selector }
+            }
+            AgentBackend::Acp => match config.command() {
+                Ok(command) => Backend::Acp { command },
+                Err(message) => return fail(message, "acp_unconfigured"),
+            },
         };
         let store = ctx.capability::<OutputStore>();
         let mut results = match &store {
@@ -330,48 +363,64 @@ impl Step for PromptStep {
             .map(|run| run.run_id.clone())
             .unwrap_or_default();
         let prompt = config.assemble(&contract, &results, &run_id);
-        let request = StageRequest {
-            node:             &config.node,
-            provider:         config.provider.as_deref(),
-            model:            config.model.as_deref(),
-            reasoning_effort: config.reasoning_effort.as_deref(),
-            speed:            config.speed.as_deref(),
-            fallbacks:        &config.fallbacks,
-            plan:             config.plan.as_ref(),
+        let (selector, agent) = match &backend {
+            Backend::Api { selector, .. } => (Some(selector.clone()), None),
+            Backend::Acp { command } => (None, Some(command.program.clone())),
         };
-        let frozen = match fallback::plan_for_stage(&mut ctx, &client.0, &request).await {
-            Ok(frozen) => frozen,
-            Err(AgentError::Failed { class, message }) => return fail(message, &class),
-            Err(AgentError::Cancelled) => return Outcome::cancelled(),
-            Err(AgentError::Model(failure)) => return fail(failure.to_string(), &failure.class()),
-        };
-        let mut plan = frozen.plan();
-        fallback::Stage::of(&ctx).plan(&plan, &frozen.notices).await;
+        let backend_name = backend.name();
+        let mut plan = None;
+        if let Backend::Api { client, .. } = &backend {
+            let request = StageRequest {
+                node:             &config.node,
+                provider:         config.provider.as_deref(),
+                model:            config.model.as_deref(),
+                reasoning_effort: config.reasoning_effort.as_deref(),
+                speed:            config.speed.as_deref(),
+                fallbacks:        &config.fallbacks,
+                plan:             config.plan.as_ref(),
+            };
+            let frozen = match fallback::plan_for_stage(&mut ctx, &client.0, &request).await {
+                Ok(frozen) => frozen,
+                Err(AgentError::Failed { class, message }) => return fail(message, &class),
+                Err(AgentError::Cancelled) => return Outcome::cancelled(),
+                Err(AgentError::Model(failure)) => {
+                    return fail(failure.to_string(), &failure.class());
+                }
+            };
+            let planned = frozen.plan();
+            fallback::Stage::of(&ctx)
+                .plan(&planned, &frozen.notices)
+                .await;
+            plan = Some(planned);
+        }
         // Fabro's prompt handler: with `project_memory` on, the working
         // directory's instruction files for the model's profile become the
         // system prompt. Petri selects the paths; Pebble's loader, the one a
-        // native session runs, reads them within its budget.
-        let system_prompt = if config.project_memory {
-            let reader = PebbleEnvironment::for_files(ctx.env.clone());
-            let never = CancellationToken::new();
-            // The working directory alone, with the profile's filenames:
-            // Pebble names the files and loads them; the discovery and the
-            // loader err only when their token is cancelled, and this one
-            // never is. A model with no profile reads the shared file.
-            let paths = match profile_of(&client.0, &selector) {
-                Some(profile) => MemoryDiscovery::working_directory()
-                    .resolve(&reader, profile, &never)
+        // native session runs, reads them within its budget. An ACP agent
+        // loads its own project documents, and ACP has no system message.
+        let system_prompt = match &backend {
+            Backend::Api { client, selector } if config.project_memory => {
+                let reader = PebbleEnvironment::for_files(ctx.env.clone());
+                let never = CancellationToken::new();
+                // The working directory alone, with the profile's filenames:
+                // Pebble names the files and loads them; the discovery and
+                // the loader err only when their token is cancelled, and this
+                // one never is. A model with no profile reads the shared
+                // file.
+                let paths = match profile_of(&client.0, selector) {
+                    Some(profile) => MemoryDiscovery::working_directory()
+                        .resolve(&reader, profile, &never)
+                        .await
+                        .unwrap_or_default(),
+                    None => vec!["AGENTS.md".to_owned()],
+                };
+                ProjectMemory::load(&reader, &paths, &never)
                     .await
-                    .unwrap_or_default(),
-                None => vec!["AGENTS.md".to_owned()],
-            };
-            ProjectMemory::load(&reader, &paths, &never)
-                .await
-                .ok()
-                .filter(|memory| !memory.is_empty())
-                .map(|memory| memory.text())
-        } else {
-            None
+                    .ok()
+                    .filter(|memory| !memory.is_empty())
+                    .map(|memory| memory.text())
+            }
+            _ => None,
         };
         let _ = ctx
             .logs
@@ -380,19 +429,24 @@ impl Step for PromptStep {
                 "node": config.node,
                 "firing": ctx.firing,
                 "attempt": ctx.attempt,
+                "backend": backend_name,
                 "model": selector,
+                "agent": agent,
                 "prompt": prompt,
                 "sources": config.sources,
             })))
             .await;
+        let (firing, attempt) = (ctx.firing, ctx.attempt);
         let completed =
             |outcome: &str, response: Option<&str>, calls: u64, repairs: u64, usage: &Usage| {
                 StepEvent::Custom(json!({
                     "kind": COMPLETED_EVENT,
                     "node": config.node,
-                    "firing": ctx.firing,
-                    "attempt": ctx.attempt,
+                    "firing": firing,
+                    "attempt": attempt,
+                    "backend": backend_name,
                     "model": selector,
+                    "agent": agent,
                     "outcome": outcome,
                     "response": response,
                     "calls": calls,
@@ -401,123 +455,63 @@ impl Step for PromptStep {
                     "duration_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 }))
             };
-        let mut messages = Vec::new();
-        if let Some(system) = &system_prompt {
-            messages.push(Message::text(Role::System, system.clone()));
-        }
-        messages.push(Message::text(Role::User, prompt));
-        let mut usage = Usage::default();
-        let mut turns = 0_u64;
-        let mut repairs = 0_u64;
-        let (parsed, text) = loop {
-            let route = plan.current().clone();
-            let selector = route.selector();
-            let mut request = Request::builder().model(&selector);
-            for message in &messages {
-                request = request.message(message.clone());
+        let mut tally = Tally::default();
+        let answered = match &mut backend {
+            Backend::Api { client, .. } => {
+                let plan = plan.as_mut().expect("an API prompt has a plan");
+                api_turns(
+                    &config,
+                    &mut ctx,
+                    &client.0,
+                    plan,
+                    system_prompt,
+                    prompt,
+                    &contract,
+                    &mut tally,
+                )
+                .await
             }
-            if let Some(effort) = route.reasoning_effort {
-                request = request.reasoning_effort(effort);
-            }
-            if let Some(speed) = route.speed {
-                request = request.speed(speed);
-            }
-            if let Some(tokens) = config.max_tokens.and_then(|t| u32::try_from(t).ok()) {
-                request = request.max_output_tokens(tokens);
-            }
-            // Fabro asks the provider for a JSON response shape when the node
-            // has a contract. A model whose catalog row does not offer that
-            // shape still answers; the contract is then enforced by the
-            // validation below alone, as it is for an agent node.
-            if let Some(format) = PromptConfig::response_format(&contract)
-                && supports_format(&client.0, &selector, &format)
-            {
-                request = request.response_format(format);
-            }
-            if let Some(ms) = config.timeout_ms {
-                request = request.timeout(Duration::from_millis(ms));
-            }
-            let request = match request.build() {
-                Ok(request) => request,
-                Err(error) => return fail(error.to_string(), "bad_config"),
-            };
-            let response = match complete(&client.0, request, &mut ctx.control).await {
-                Ok(Some(response)) => response,
-                Ok(None) => return Outcome::cancelled(),
-                Err(error) => {
-                    let failure = ModelFailure::from_error(&error);
-                    if failure.eligible && plan.has_next() {
-                        // The same messages, on the next route; the repair
-                        // history so far travels with them. A prompt node
-                        // runs no session, so the move is reported here, on
-                        // the node's stderr.
-                        plan.advance();
-                        ctx.log(
-                            LogStream::Stderr,
-                            format!(
-                                "model fallback: {} failed ({}); continuing on {} (attempt {} of \
-                                 the plan)",
-                                plan.previous().selector(),
-                                failure.kind,
-                                plan.current().selector(),
-                                plan.position()
-                            ),
-                        )
-                        .await;
-                        continue;
-                    }
-                    let _ = ctx
-                        .logs
-                        .send(completed("failed", None, turns, repairs, &usage))
-                        .await;
-                    let mut outcome = fail(failure.to_string(), &failure.class());
-                    outcome.metrics = metrics(started, turns, &usage);
-                    return outcome;
-                }
-            };
-            turns += 1;
-            usage = usage.saturating_add(response.usage_with_cost());
-            let text = response.text();
-            ctx.log(LogStream::Stdout, text.clone()).await;
-            match validate(&contract, &text) {
-                Ok(parsed) => break (parsed, text),
-                Err(problem) if repairs < config.output_retries => {
-                    repairs += 1;
-                    ctx.log(
-                        LogStream::Stderr,
-                        format!(
-                            "the response does not meet the output contract ({problem}); repair \
-                             turn {repairs}"
-                        ),
-                    )
-                    .await;
-                    messages.push(Message::text(Role::Assistant, text));
-                    messages.push(Message::text(Role::User, repair_message(&problem)));
-                }
-                Err(problem) => {
-                    let _ = ctx
-                        .logs
-                        .send(completed("failed", Some(&text), turns, repairs, &usage))
-                        .await;
-                    let mut outcome = fail(
-                        format!(
-                            "output schema validation failed after {repairs} repair attempt(s): \
-                             {problem}"
-                        ),
-                        "bad_output",
-                    );
-                    outcome.metrics = metrics(started, turns, &usage);
-                    return outcome;
-                }
+            Backend::Acp { command } => {
+                acp_turns(&config, &mut ctx, command, prompt, &contract, &mut tally).await
             }
         };
+        let (parsed, text) = match answered {
+            Ok(answer) => answer,
+            Err(Ended::Cancelled) => return Outcome::cancelled(),
+            Err(Ended::Failed {
+                class,
+                message,
+                response,
+            }) => {
+                let _ = ctx
+                    .logs
+                    .send(completed(
+                        "failed",
+                        response.as_deref(),
+                        tally.turns,
+                        tally.repairs,
+                        &tally.usage,
+                    ))
+                    .await;
+                let mut outcome = fail(message, &class);
+                outcome.metrics = metrics(started, &tally);
+                return outcome;
+            }
+        };
+        let (turns, repairs) = (tally.turns, tally.repairs);
 
         let mut stage = Stage::new(StageOutcome::Succeeded, on_failure)
             .with_routing(routes.clone(), kv.clone())
             .with_retries(on_retries_exhausted, final_attempt);
         stage.output.insert("text".into(), json!(text));
         stage.output.insert("turns".into(), json!(turns));
-        stage.output.insert("model".into(), json!(selector));
+        if let Some(selector) = &selector {
+            stage.output.insert("model".into(), json!(selector));
+        }
+        if let Some(agent) = &agent {
+            stage.output.insert("agent".into(), json!(agent));
+            stage.output.insert("backend".into(), json!(backend_name));
+        }
         if !config.sources.is_empty() {
             stage.output.insert("sources".into(), json!(config.sources));
             stage.output.insert(
@@ -571,11 +565,11 @@ impl Step for PromptStep {
                 Some(&text),
                 turns,
                 repairs,
-                &usage,
+                &tally.usage,
             ))
             .await;
         let mut outcome = stage.into_outcome(&config.node);
-        outcome.metrics = metrics(started, turns, &usage);
+        outcome.metrics = metrics(started, &tally);
         outcome
     }
 }
@@ -619,17 +613,264 @@ async fn complete(
     }
 }
 
-fn metrics(started: Instant, turns: u64, usage: &Usage) -> Metrics {
+fn metrics(started: Instant, tally: &Tally) -> Metrics {
+    let mut custom: BTreeMap<SmolStr, Value> = [
+        (SmolStr::new("prompt.calls"), json!(tally.turns)),
+        (SmolStr::new("prompt.usage"), json!(tally.usage)),
+    ]
+    .into_iter()
+    .collect();
+    custom.extend(tally.extra.clone());
     Metrics {
         duration_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-        custom: [
-            (SmolStr::new("prompt.calls"), json!(turns)),
-            (SmolStr::new("prompt.usage"), json!(usage)),
-        ]
-        .into_iter()
-        .collect(),
+        custom,
         ..Metrics::default()
     }
+}
+
+/// What a prompt runs on, once set up.
+enum Backend {
+    Api {
+        client:   Arc<PebbleClient>,
+        selector: String,
+    },
+    Acp {
+        command: AgentCommand,
+    },
+}
+
+impl Backend {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Api { .. } => "api",
+            Self::Acp { .. } => acp::BACKEND,
+        }
+    }
+}
+
+/// What the prompt's calls cost and did, whichever way they ended.
+#[derive(Default)]
+struct Tally {
+    turns:   u64,
+    repairs: u64,
+    usage:   Usage,
+    /// The backend's own metrics beside `prompt.*`: an ACP session's
+    /// `acp.turns`, `acp.usage` and `acp.context`.
+    extra:   BTreeMap<SmolStr, Value>,
+}
+
+/// Why a prompt did not produce an answer that meets its contract.
+enum Ended {
+    Cancelled,
+    Failed {
+        class:    String,
+        message:  String,
+        /// The last response, when the contract refused it.
+        response: Option<String>,
+    },
+}
+
+impl Ended {
+    fn failed(class: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Failed {
+            class:    class.into(),
+            message:  message.into(),
+            response: None,
+        }
+    }
+
+    /// The contract's last refusal, after every repair turn.
+    fn bad_output(repairs: u64, problem: &str, text: String) -> Self {
+        Self::Failed {
+            class:    "bad_output".into(),
+            message:  format!(
+                "output schema validation failed after {repairs} repair attempt(s): {problem}"
+            ),
+            response: Some(text),
+        }
+    }
+}
+
+impl From<AgentError> for Ended {
+    fn from(error: AgentError) -> Self {
+        match error {
+            AgentError::Cancelled => Self::Cancelled,
+            AgentError::Failed { class, message } => Self::failed(class, message),
+            AgentError::Model(failure) => Self::failed(failure.class(), failure.to_string()),
+        }
+    }
+}
+
+/// The API path: one request per turn on the fallback plan, a repair turn
+/// appended to the same messages.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the turn loop reads the stage's whole setup; a struct would only rename it"
+)]
+async fn api_turns(
+    config: &PromptConfig,
+    ctx: &mut StepCtx,
+    client: &Client,
+    plan: &mut Plan,
+    system_prompt: Option<String>,
+    prompt: String,
+    contract: &Contract,
+    tally: &mut Tally,
+) -> Result<(Parsed, String), Ended> {
+    let mut messages = Vec::new();
+    if let Some(system) = system_prompt {
+        messages.push(Message::text(Role::System, system));
+    }
+    messages.push(Message::text(Role::User, prompt));
+    loop {
+        let route = plan.current().clone();
+        let selector = route.selector();
+        let mut request = Request::builder().model(&selector);
+        for message in &messages {
+            request = request.message(message.clone());
+        }
+        if let Some(effort) = route.reasoning_effort {
+            request = request.reasoning_effort(effort);
+        }
+        if let Some(speed) = route.speed {
+            request = request.speed(speed);
+        }
+        if let Some(tokens) = config.max_tokens.and_then(|t| u32::try_from(t).ok()) {
+            request = request.max_output_tokens(tokens);
+        }
+        // Fabro asks the provider for a JSON response shape when the node
+        // has a contract. A model whose catalog row does not offer that
+        // shape still answers; the contract is then enforced by the
+        // validation below alone, as it is for an agent node.
+        if let Some(format) = PromptConfig::response_format(contract)
+            && supports_format(client, &selector, &format)
+        {
+            request = request.response_format(format);
+        }
+        if let Some(ms) = config.timeout_ms {
+            request = request.timeout(Duration::from_millis(ms));
+        }
+        let request = request
+            .build()
+            .map_err(|error| Ended::failed("bad_config", error.to_string()))?;
+        let response = match complete(client, request, &mut ctx.control).await {
+            Ok(Some(response)) => response,
+            Ok(None) => return Err(Ended::Cancelled),
+            Err(error) => {
+                let failure = ModelFailure::from_error(&error);
+                if failure.eligible && plan.has_next() {
+                    // The same messages, on the next route; the repair
+                    // history so far travels with them. A prompt node
+                    // runs no session, so the move is reported here, on
+                    // the node's stderr.
+                    plan.advance();
+                    ctx.log(
+                        LogStream::Stderr,
+                        format!(
+                            "model fallback: {} failed ({}); continuing on {} (attempt {} of the \
+                             plan)",
+                            plan.previous().selector(),
+                            failure.kind,
+                            plan.current().selector(),
+                            plan.position()
+                        ),
+                    )
+                    .await;
+                    continue;
+                }
+                return Err(Ended::failed(failure.class(), failure.to_string()));
+            }
+        };
+        tally.turns += 1;
+        tally.usage = tally.usage.saturating_add(response.usage_with_cost());
+        let text = response.text();
+        ctx.log(LogStream::Stdout, text.clone()).await;
+        match validate(contract, &text) {
+            Ok(parsed) => return Ok((parsed, text)),
+            Err(problem) if tally.repairs < config.output_retries => {
+                tally.repairs += 1;
+                repair_notice(ctx, &problem, tally.repairs).await;
+                messages.push(Message::text(Role::Assistant, text));
+                messages.push(Message::text(Role::User, repair_message(&problem)));
+            }
+            Err(problem) => return Err(Ended::bad_output(tally.repairs, &problem, text)),
+        }
+    }
+}
+
+/// The ACP path: one agent session in the stage's workspace, tool-free (every
+/// permission request is rejected), the assembled prompt as its first turn
+/// and each repair as a further turn in the same session. The node's
+/// `timeout` bounds each turn, as it does an ACP agent node's. The session's
+/// usage is the prompt's.
+async fn acp_turns(
+    config: &PromptConfig,
+    ctx: &mut StepCtx,
+    command: &AgentCommand,
+    prompt: String,
+    contract: &Contract,
+    tally: &mut Tally,
+) -> Result<(Parsed, String), Ended> {
+    if config.model.is_some() || config.provider.is_some() || config.reasoning_effort.is_some() {
+        tracing::warn!(node = %config.node, "the ACP command owns model selection; model, provider and reasoning_effort are observer metadata");
+    }
+    let mut client = spawn_acp(command, ctx).await?;
+    client.deny_tools("a prompt node runs no tools");
+    let mut session = open_acp(client, ctx).await?;
+    let result = acp_session_turns(config, ctx, &mut session, prompt, contract, tally).await;
+    if let Some(usage) = session.acp_usage() {
+        tally.usage = usage;
+    }
+    tally.extra = session.metrics(tally.turns);
+    let reason = match &result {
+        Ok(_) => ShutdownReason::Completed,
+        Err(Ended::Cancelled) => ShutdownReason::Cancelled,
+        Err(Ended::Failed { .. }) => ShutdownReason::Error,
+    };
+    let _ = session.shutdown(reason, ctx.env.grace()).await;
+    result
+}
+
+async fn acp_session_turns(
+    config: &PromptConfig,
+    ctx: &mut StepCtx,
+    session: &mut Session,
+    prompt: String,
+    contract: &Contract,
+    tally: &mut Tally,
+) -> Result<(Parsed, String), Ended> {
+    let mut next = AgentPrompt::Generated(prompt);
+    loop {
+        let text = session
+            .prompt(
+                next,
+                &mut ctx.control,
+                ctx.env.grace(),
+                config.timeout_ms.map(Duration::from_millis),
+            )
+            .await?;
+        tally.turns += 1;
+        ctx.log(LogStream::Stdout, text.clone()).await;
+        match validate(contract, &text) {
+            Ok(parsed) => return Ok((parsed, text)),
+            Err(problem) if tally.repairs < config.output_retries => {
+                tally.repairs += 1;
+                repair_notice(ctx, &problem, tally.repairs).await;
+                next = AgentPrompt::Generated(repair_message(&problem));
+            }
+            Err(problem) => return Err(Ended::bad_output(tally.repairs, &problem, text)),
+        }
+    }
+}
+
+async fn repair_notice(ctx: &StepCtx, problem: &str, repairs: u64) {
+    ctx.log(
+        LogStream::Stderr,
+        format!(
+            "the response does not meet the output contract ({problem}); repair turn {repairs}"
+        ),
+    )
+    .await;
 }
 
 /// The branch results a prompted fan-in joins, one section per branch in

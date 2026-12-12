@@ -46,7 +46,7 @@ const HANDLER_SPECIFIC: &[(&str, &[Kind])] = &[
 ];
 
 /// The attributes only the API backend reads (Fabro's `backend_valid`).
-const API_ONLY_ATTRS: &[&str] = &[
+pub(super) const API_ONLY_ATTRS: &[&str] = &[
     "model",
     "provider",
     "reasoning_effort",
@@ -262,6 +262,7 @@ pub(super) fn script_absolute_cd(node: &NodeDecl, script: &str, diags: &mut Diag
 pub(super) fn acp_api_only_attributes(
     node: &NodeDecl,
     styled: &HashSet<(String, String)>,
+    defaulted: bool,
     diags: &mut Diagnostics,
 ) {
     let present: Vec<&str> = API_ONLY_ATTRS
@@ -279,23 +280,41 @@ pub(super) fn acp_api_only_attributes(
         .map(|attr| format!("`{attr}`"))
         .collect::<Vec<_>>()
         .join(", ");
-    diags.push(
+    let span = node.attrs.span_of(first, &node.span);
+    // On ACP by the run settings' default alone, the node was written for
+    // any backend: its API-only attributes are ignored, not refused.
+    let diagnostic = if defaulted {
+        Diagnostic::warning(
+            "attractor.acp_default_ignores_attributes",
+            span,
+            format!(
+                "node `{}` runs on the run's default `backend=\"acp\"` (`[run.agent] backend`), \
+                 which ignores {list}; the ACP agent chooses its own model",
+                node.id
+            ),
+        )
+        .with_hint(format!(
+            "set `backend=\"api\"` on the node to run it on {list}, or remove them"
+        ))
+    } else {
         Diagnostic::error(
             "attractor.acp_api_only_attributes",
-            node.attrs.span_of(first, &node.span),
+            span,
             format!(
                 "node `{}` runs on `backend=\"acp\"`, which does not read {list}; the ACP agent \
                  chooses its own model",
                 node.id
             ),
         )
-        .with_hint(format!("remove {list}, or use `backend=\"api\"`")),
-    );
+        .with_hint(format!("remove {list}, or use `backend=\"api\"`"))
+    };
+    diags.push(diagnostic);
 }
 
 /// Fabro's `backend_valid`, the missing-command clause: an agent on
 /// `backend="acp"` names its agent through `acp.command` or `acp.config`,
-/// on the node or on the graph; without one the step fails at run time.
+/// on the node or on the graph, or the run settings name one in
+/// `[run.agent.acp]`; without one the step fails at run time.
 pub(super) fn acp_requires_command(node: &NodeDecl, diags: &mut Diagnostics) {
     diags.push(
         Diagnostic::error(
@@ -306,7 +325,10 @@ pub(super) fn acp_requires_command(node: &NodeDecl, diags: &mut Diagnostics) {
                 node.id
             ),
         )
-        .with_hint("set `acp.command` or `acp.config` on the node or on the graph"),
+        .with_hint(
+            "set `acp.command` or `acp.config` on the node or on the graph, or `[run.agent.acp]` \
+             in the run settings",
+        ),
     );
 }
 

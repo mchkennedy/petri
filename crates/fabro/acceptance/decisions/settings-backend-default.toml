@@ -1,0 +1,9 @@
+id = "settings-backend-default"
+title = "A settings-level default agent backend"
+scenarios = ["*"]
+bundles = ["*"]
+fabro = "`[run.agent]` denies unknown keys, so `backend` and `[run.agent.acp]` are refused; a run's backend comes from node, stylesheet and graph attributes only."
+petri = "`[run.agent] backend` and `[run.agent.acp]` in `workflow.toml`, `.fabro/project.toml` or the host's `settings.toml` set the lowest-precedence backend and ACP agent for agent nodes, prompt nodes, prompted fan-ins and prompt and agent hooks; a node on ACP only by this default has its API-only attributes ignored with a warning. Each layer that sets a key warns `fabro.petri_extension`."
+user_visible_effect = "A settings layer that sets `[run.agent] backend` loads on Petri only; with `acp`, every LLM use of the run goes through the named ACP agent unless a graph, stylesheet or node chooses otherwise."
+reason = "Operators who run every LLM use through an ACP agent need one place to say so, rather than editing every workflow."
+acceptance = "No differential scenario sets `[run.agent] backend` or `[run.agent.acp]`; retire when the pinned Fabro accepts them."

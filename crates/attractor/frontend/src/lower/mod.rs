@@ -45,7 +45,7 @@ pub use promotion::ROUTES_KEY;
 pub use routing::{FailurePolicy, Policy};
 use serde_json::{Value, json};
 pub use settings::{
-    CloneSettings, EnvValue, Environment, ModelDefaults, ModelOverride, RunSettings,
+    AgentDefault, CloneSettings, EnvValue, Environment, ModelDefaults, ModelOverride, RunSettings,
 };
 pub use skills::SkillSettings;
 use smol_str::SmolStr;
@@ -152,6 +152,19 @@ pub fn shape_of(node: &NodeDecl) -> String {
         return "parallelogram".into();
     }
     "box".into()
+}
+
+/// Where an LLM node's backend was named, lowest precedence last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendSource {
+    /// The node's own attribute, or a stylesheet rule that wrote it.
+    Node,
+    /// The graph's `backend` attribute.
+    Graph,
+    /// The run settings' default (`[run.agent] backend`).
+    Settings,
+    /// Nowhere: the API.
+    None,
 }
 
 /// One declared node: its engine node, its kind and its failure policy.

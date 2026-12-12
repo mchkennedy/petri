@@ -58,6 +58,42 @@ pub const KIND: StepKindId = AGENT_KIND;
 /// The environment variable naming the ACP command for nodes that set none.
 pub const DEFAULT_COMMAND_ENV: &str = "PETRI_ACP_COMMAND";
 
+/// The ACP agent a stage's `acp` value names (`{command}` or `{config}`),
+/// else `default` (the `PETRI_ACP_COMMAND` line), with the workflow's
+/// secrets beneath its own env whichever names it. `node` names the stage
+/// in the error when nothing names an agent.
+pub(crate) fn acp_command(
+    node: &str,
+    acp: Option<&Value>,
+    env: &BTreeMap<String, EnvValue>,
+    default: Option<&str>,
+) -> Result<AgentCommand, String> {
+    let named = 'named: {
+        if let Some(acp) = acp {
+            if let Some(line) = acp.get("command").and_then(Value::as_str) {
+                break 'named AgentCommand::from_command_line(line);
+            }
+            if let Some(config) = acp.get("config") {
+                break 'named AgentCommand::from_config(config);
+            }
+        }
+        match default {
+            Some(line) if !line.trim().is_empty() => AgentCommand::from_command_line(line),
+            _ => Err(format!(
+                "node `{node}` names no ACP agent: set `acp.command` or `acp.config` on the \
+                 node or the graph, `[run.agent.acp]` in the run settings, or \
+                 {DEFAULT_COMMAND_ENV} in the environment"
+            )),
+        }
+    };
+    Ok(named?.with_workflow_env(env))
+}
+
+/// The ACP command line a stage falls back on when it names no agent.
+pub(crate) fn default_command() -> Option<String> {
+    env::var(DEFAULT_COMMAND_ENV).ok()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
@@ -186,32 +222,13 @@ pub struct AgentStep;
 
 impl AgentConfig {
     fn command(&self) -> Result<AgentCommand, String> {
-        self.command_or(env::var(DEFAULT_COMMAND_ENV).ok().as_deref())
+        self.command_or(default_command().as_deref())
     }
 
     /// The node's agent, else `default` (the `PETRI_ACP_COMMAND` line), with
     /// the workflow's secrets beneath its own env whichever names it.
     fn command_or(&self, default: Option<&str>) -> Result<AgentCommand, String> {
-        Ok(self.named_command(default)?.with_workflow_env(&self.env))
-    }
-
-    fn named_command(&self, default: Option<&str>) -> Result<AgentCommand, String> {
-        if let Some(acp) = &self.acp {
-            if let Some(line) = acp.get("command").and_then(Value::as_str) {
-                return AgentCommand::from_command_line(line);
-            }
-            if let Some(config) = acp.get("config") {
-                return AgentCommand::from_config(config);
-            }
-        }
-        match default {
-            Some(line) if !line.trim().is_empty() => AgentCommand::from_command_line(line),
-            _ => Err(format!(
-                "node `{}` names no ACP agent: set `acp.command` or `acp.config` on the node or \
-                 the graph, or {DEFAULT_COMMAND_ENV} in the environment",
-                self.node
-            )),
-        }
+        acp_command(&self.node, self.acp.as_ref(), &self.env, default)
     }
 
     fn contract(&self) -> Result<Contract, String> {

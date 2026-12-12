@@ -310,15 +310,20 @@ fn an_acp_agent_is_left_alone() {
     start [shape=Mdiamond]
     exit [shape=Msquare]
     a [prompt="x"]
-    start -> a -> exit
+    p [shape=tab, prompt="y"]
+    start -> a -> p -> exit
 }"#,
         chains(&[("model", &["test:small"])]),
     );
-    let before = serde_json::to_value(&node(&graph, "a").step.config).expect("json");
+    // An ACP agent and an ACP prompt: neither runs a fallback plan.
+    let before =
+        ["a", "p"].map(|name| serde_json::to_value(&node(&graph, name).step.config).expect("json"));
     let problems = resolve_graph(&client, &mut graph);
     assert!(problems.is_empty(), "{problems:?}");
-    let after = serde_json::to_value(&node(&graph, "a").step.config).expect("json");
+    let after =
+        ["a", "p"].map(|name| serde_json::to_value(&node(&graph, name).step.config).expect("json"));
     assert_eq!(before, after);
+    assert!(after[1].get(PLAN_KEY).is_none(), "{}", after[1]);
 }
 
 /// A graph admitted without a catalog keeps its table on `start`, and the

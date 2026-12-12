@@ -88,11 +88,11 @@ a warning; the importing workflow's stylesheet governs.
 | `Msquare` exit | `attractor/stage`; `Completion::TerminalNode(exit)` | `kind = "exit"`, the workflow name, the merged hooks |
 | `diamond` conditional | `noop` | |
 | `box` agent | `attractor/agent` | prompt, goal, `fidelity` and `default_fidelity`, `thread_id`, `default_thread` and the node's classes, `project_memory`, `backend`, model settings (`model`, `provider`, `reasoning_effort`, `speed`, `max_tokens`), `output_schema`, `output_retries`, `acp`, `mcps` (the run's MCP servers), the workflow's stage list for the preamble |
-| `tab` prompt | `attractor/prompt` | prompt, goal, `fidelity` and the thread attributes (accepted; a prompt node never continues a conversation), `project_memory`, model settings (`model`, `provider`, `reasoning_effort`, `speed`, `max_tokens`), `output_schema`, `output_retries`; API-only: `backend="acp"` on the node is `attractor.prompt_backend`, and the graph's ACP settings never reach it |
+| `tab` prompt | `attractor/prompt` | prompt, goal, `fidelity` and the thread attributes (accepted; a prompt node never continues a conversation), `project_memory`, `backend`, model settings (`model`, `provider`, `reasoning_effort`, `speed`, `max_tokens`), `output_schema`, `output_retries`; on `backend="acp"` (the node's, a stylesheet's or the graph's) also `acp` and `env`, as an agent node's |
 | `parallelogram` command, or any node with `script` | `attractor/command` | script, language, `stdin` (an expression over `kv`), `output_schema`, `env` (the environment's `$secret` values and existing overlays in saved graphs) |
 | `hexagon` human | `attractor/human` | the choices (from the edges, each with the edge's `human.description` and `human.preview` when set), `question_type`, `freeform_target`, `sensitive`, `review_target`, `default_choice` (from `human.default_choice`), `timeout_ms` |
 | `component` parallel | `attractor/fork`: takes the fork snapshot of `kv` (and of the stage records for agent or prompt targets) once per visit, offloads the `for_each` source list and every other value above 4 KiB to the output store, and outputs `{ snapshot, nodes, occurrence, items? }`; each branch target becomes a synthetic `attractor/branch` delegate (`kind = "parallel.branch"`) that runs a copy of the target in a child invocation from that snapshot; `for_each` marks the delegate `Expansion::ForEach` (below) | fork: `label`, `node`, `kv`, `nodes`, `source`, `inline`; branch: `label`, `node`, `fork`, `index`, `item`, `for_each`, `max_parallel`, `child_digest`, `target_kind`, `kv`, `nodes`, `generation` |
-| `tripleoctagon` fan-in | `attractor/fan_in`, `join: all`; publishes `parallel.results` and `parallel.branch_count`; its output is the ordered branch results | |
+| `tripleoctagon` fan-in | `attractor/fan_in`, `join: all`; publishes `parallel.results` and `parallel.branch_count`; its output is the ordered branch results. With a `prompt`, `attractor/prompt` over the results, on the API or, with `backend="acp"`, on an ACP agent | |
 | `tripleoctagon` fan-in with a `prompt` | `attractor/prompt`, `join: all`: the ordered barrier, the same `parallel.results` publication, then one model call over the branch results (`sources`, `branch_results`) | |
 | a `component` whose branches share a plain successor | a synthetic `<fork>.fan_in` (`attractor/fan_in`, `synthetic: true`) before that successor | |
 | `insulator` wait | `attractor/wait` | `duration_ms` |
@@ -126,9 +126,11 @@ in the step config, 600 s by default) and fails with `Script timed out after
 Nms` and class `timeout`; the human gate's timeout is its answer deadline (see
 "Steps at run time"); the ACP agent hands the deadline to its turn. The
 driver arms no timer of its own around those steps, so a human gate's 30 day
-default is not an answer deadline. Every other node, including a native
-`backend="api"` agent (also the default when no backend is set) and a `tab`
-prompt on it, is `ExecutorEnforced`: the driver's timer counts active work
+default is not an answer deadline. A `tab` prompt hands its deadline to its
+model request on the API and to its turn on ACP, and a prompted fan-in on
+ACP does the same, so they are `HandlerManaged` too. Every other node,
+including a native `backend="api"` agent (also the default when no backend
+is set) and a prompted fan-in on the API, is `ExecutorEnforced`: the driver's timer counts active work
 only, stops while the step has a question pending with the host, and resumes
 with the remaining time when the last pending question is answered. A
 sibling's question never extends another stage's budget. On expiry the driver cancels the step (for a native agent,
@@ -448,6 +450,26 @@ the coordinator registers `attractor_steps::workflow::ChildInvoker`.
   `model`, `outcome`, `response`, `calls`, `repairs`, `usage`,
   `duration_ms`) after the last. Metrics: `prompt.calls`, `prompt.usage`.
   `usage` is the calls' sum as a lithos-llm `Usage` ("Usage" below).
+  Both events also carry `backend` (`api` or `acp`) and `agent` (the ACP
+  command's program, else null); `model` is null on ACP.
+  On `backend="acp"` (the node's, a stylesheet's, the graph's or the run
+  settings' default, as for an agent node) the prompt runs as one ACP agent session in the node's scope
+  instead, and needs no model client: the agent is started from `acp.command`
+  / `acp.config` (node, graph, run settings, then `PETRI_ACP_COMMAND`) with the workflow's
+  secrets, as an agent node's is ("ACP products" below); the assembled prompt
+  is its first `session/prompt`, and each repair turn a further prompt in the
+  same session. There is no fallback plan, no requested response format (the
+  contract rides the prompt and the validation enforces it), and no project
+  memory (the agent loads its own; ACP has no system message). A prompt
+  promises no tools: every `session/request_permission` is answered with the
+  rejecting option, recorded with `blocked = "a prompt node runs no tools"`,
+  and the node says once on stderr that the agent owns its tools and may run
+  those it never asks about. The node's `timeout` bounds each turn as for an
+  ACP agent, and an ACP turn failure is `retry_requested` as there. The
+  result mapping, the events and the fan-in's `parallel.results` publication
+  are the API path's; the output adds `backend` and `agent`. Metrics:
+  `prompt.calls` (the turns), `prompt.usage` (the session's usage), and the
+  session's `acp.turns`, `acp.usage`, `acp.context`.
 - **`attractor/agent`** assembles the prompt from the goal, the preamble of
   earlier stages at the node's resolved fidelity, and the node's prompt
   ("Fidelity and threads" below). Both backends share routing, `output_schema`
@@ -470,12 +492,13 @@ the coordinator registers `attractor_steps::workflow::ChildInvoker`.
   catalog default) is required.
   `backend="acp"` starts
   the Agent Client Protocol command from `acp.command` / `acp.config` (node,
-  graph, then `PETRI_ACP_COMMAND`). The ACP command owns model selection;
+  graph, the run settings' agent, then `PETRI_ACP_COMMAND`). The ACP command owns model selection;
   model settings are observer metadata. What a real product needs, and what
   the client gives it, is under "ACP products" below. `provider` (or `default_provider`) qualifies the
   model selector, and `reasoning_effort` configures the actual model request.
-  The node's backend overrides the graph's backend; model stylesheets can also
-  select it. `acp.command` and `acp.config` are one choice wherever they are
+  The node's backend overrides the graph's backend, which overrides the run
+  settings' default (`RunSettings::agent`; Fabro's `[run.agent] backend`, see
+  `crates/fabro/FORMAT.md`); model stylesheets can also select it. `acp.command` and `acp.config` are one choice wherever they are
   inherited: a node, a `node [...]` default or an import placeholder that sets
   either replaces both from the level above, and a later statement about the
   same node replaces an earlier one's pair. An ACP node that sets neither
@@ -484,8 +507,9 @@ the coordinator registers `attractor_steps::workflow::ChildInvoker`.
   `acp.command` must split into a non-empty command line, and `acp.config`
   must be a JSON object with a non-empty `command` (the step checks the rest
   of the stdio shape when it starts the agent). Graph ACP configuration
-  applies only to ACP nodes. Setting ACP options on a node that runs on the
-  API, by `backend="api"` or because no backend is set, is an error. An ACP
+  applies only to ACP nodes, prompt nodes and prompted fan-ins included.
+  Setting ACP options on a node that runs on the API, by `backend="api"` or
+  because no backend is set, is an error. An ACP
   turn that fails after
   the agent started (the process exits before the protocol completes, a
   protocol error, a rejected request, a stop reason other than `end_turn` or
@@ -673,7 +697,19 @@ discard is refused without running its tools), and a turn past the bound that
 asks for tools again ends the hook, which fails open with the reference's
 warning `agent hook exhausted max tool rounds, proceeding` and its usage and
 events on the record; `max_tool_rounds = 0` proceeds without a model call, as
-Fabro's empty loop does. Events, as
+Fabro's empty loop does. A prompt or agent hook may also set `backend`
+(`"api"` by default, or `"acp"`) and an `acp` table (`command = "..."` or
+`config = { command, args, env }`, as a node's `acp.command`/`acp.config`;
+without one, `PETRI_ACP_COMMAND`), a Petri extension that warns
+`fabro.petri_extension` at load. On `"acp"` the hook's evaluation is one ACP agent
+session in the firing's scope with the hook's instructions and context as
+its prompt, needing no model client: a prompt hook's session runs no tools
+(every permission request is rejected with `a prompt hook runs no tools`), an
+agent hook's agent uses its own tools (permissions allowed, since hooks fire
+no hooks), `model` and `max_tool_rounds` do not apply, and the verdict, fail
+open, usage and `hook.activity` record are as on the API, with `backend:
+"acp"` on the activity. An ACP hook's environment carries no run secrets, and
+one with no scope yet is `unsupported`. Events, as
 Fabro names them: `run_start`, `run_complete`, `run_failed`, `stage_start`,
 `stage_complete`, `stage_failed`, `stage_retrying`, `edge_selected`,
 `parallel_start`, `parallel_complete`, `sandbox_ready`, `sandbox_cleanup`,
@@ -1312,7 +1348,8 @@ anyway. Secrets in `env` and `headers` are resolved when the servers are
 named, through the run's `SecretProvider`, and never written down; the
 masker applies to every event. Sub-agents: Pebble registers MCP tools as
 inheritable by child sessions (readiness item 9d verifies that against the
-reference). ACP agents receive no MCP servers (Fabro passes none either).
+reference). An ACP agent node is offered the same servers in its
+`session/new` ("MCP servers on ACP" below).
 
 Events. Pebble's own events, recorded as `step.progress.recorded` payloads
 under the node,
@@ -1338,6 +1375,67 @@ kind, for the one fact Pebble cannot know:
 Petri emitted `fabro.mcp.server` (`starting`, `ready`, `failed`,
 `disconnected`, `stopped`) and `fabro.mcp.tool` until 2026-09-12; decision
 `pebble-events-are-the-agent-contract` records their removal.
+
+#### MCP servers on ACP
+
+An ACP agent owns its tools; what ACP lets a client give it is the
+`mcpServers` list of `session/new`, servers the agent connects to itself,
+from wherever it runs (`attractor_steps::host_mcp`). An agent node on ACP
+sends `initialize`, then `session/new` with, in order:
+
+1. the run's configured servers (the node's `mcps`), in ACP's shape: a
+   `stdio` entry is `{ name, command, args, env }` (the first element of the
+   entry's argv is the command), an `http` entry is `{ type: "http", name,
+   url, headers }`, or `type: "sse"` with `protocol = "sse"`; `env` and
+   `headers` as `{ name, value }` lists, `$secret` values resolved through
+   the run's `SecretProvider` (so registered with the masker). Placement is
+   the agent's, not Petri's host's: the agent spawns a stdio server in its
+   own environment (the scope: a container on Docker), so its command must
+   exist there, and reaches an http server over that environment's network.
+   A `sandbox` entry needs Petri to launch the server and route to its port,
+   which ACP cannot express, so it is dropped with that reason; so is an
+   entry whose secret the run cannot supply, as the native backend skips
+   it. `startup_timeout` and `tool_timeout` are the agent's own business on
+   ACP and are not passed;
+2. the servers an embedding host offers through the
+   `attractor_steps::host_mcp::HostMcpServers` capability, asked once per
+   session after `initialize` with a `HostMcpContext`: the run, invocation,
+   execution, node, firing and attempt (as `HostToolContext`), the MCP
+   transports the agent advertised, and the scope's `ExecEnv` (where the
+   agent runs: `ExecEnv::host_address` says how a process there reaches the
+   host). The host answers with servers, the values in them that are
+   sensitive (registered with the run's masker before the session opens, so
+   an agent that prints one is masked in every log and event) and the servers
+   it withheld, with reasons. A run that registered the capability on a
+   driver without the coordinator's `ExecutionIdentity` fails the node with
+   `capability_unavailable`, as `HostTools` does. The standalone runner
+   registers none. A host server whose name a server before it already
+   takes (a configured one, or an earlier host server) is withheld with the
+   reason, so the agent gets one server per name and the operator's entry
+   keeps it.
+
+The client then offers every stdio server and an `http` or `sse` one only
+when the agent's `initialize` advertised that transport
+(`agentCapabilities.mcpCapabilities.http` / `.sse`); the others are dropped
+with `the agent does not advertise <transport> MCP support`. The
+`session/new` params carry the servers' values to the agent's stdin and are
+never recorded. Every dropped server is one stderr line on the node, `MCP
+server \`<name>\` (<transport>) not offered to the ACP agent: <reason>`, and
+the node records one `StepEvent::Custom` when anything was offered or
+dropped:
+
+| `kind` | Fields | When |
+|---|---|---|
+| `attractor.acp.mcp` | `node`, `firing`, `attempt`, `offered` (`[{ name, transport }]`), `dropped` (`[{ name, transport, reason }]`) | once per agent-node session, after `session/new` answers; when `session/new` fails, what the session was to be offered instead (the stderr lines too), so the failure keeps them; names, transports and reasons only, never a header or env value |
+
+The tools the agent then calls are its own: they appear in the `acp`
+envelope as the agent reports them (`tool_call`, and a
+`session/request_permission` when it asks), and the run's tool hooks see
+them at those two boundaries like any ACP tool. Prompt nodes, prompted
+fan-ins and prompt hooks are tool-free and are offered no server. ACP agent
+hooks are offered none either: a hook's agent runs outside a stage, with no
+run secrets and no capabilities, and the native backend gives agent hooks
+neither MCP servers nor host tools.
 ### Skills
 
 A skill is a `<dir>/<name>/SKILL.md` file: a frontmatter block with `name:`
@@ -1468,7 +1566,6 @@ call to the prompt that compacted, so these two are a breakdown of
 | `outcome=X` for X outside the four outcomes (and, after 2026-10-04, `success`) | `unsupported.outcome_value` |
 | `llm_prompt`, `is_codergen`, `node_type`, bare-number timeouts (the legacy dialect the reference implementation no longer reads) | `unsupported.legacy_dialect` |
 | an `import` Fabro's transform would refuse (missing file, bad boundary, cycle, extra placeholder attribute) | `attractor.import` |
-| `backend="acp"` on a `tab` prompt node | `attractor.prompt_backend` |
 | `acp_command` (legacy) | `unsupported.acp_command` |
 | an unbound `{{ inputs.* }}` (a warning, `attractor.unbound_input`, under `petri check` with no inputs) | `unsupported.template.unbound_input` |
 | ports, HTML strings, undirected graphs, `strict`, anonymous subgraphs | `unsupported.dot.*` |
@@ -1476,12 +1573,13 @@ call to the prompt that compacted, so these two are a breakdown of
 | a node whose every outgoing edge has a `condition`, so no edge is the fallback | `attractor.all_conditional_edges` |
 | a node that sets both `script` and `prompt` | `attractor.script_prompt_conflict` |
 | `for_each` on a node that is not a `component` | `attractor.for_each.not_parallel` |
-| an agent on `backend="acp"` with no `acp.command` or `acp.config` on the node or the graph | `attractor.acp_requires_command` |
+| an agent, prompt node or prompted fan-in on `backend="acp"` with no `acp.command` or `acp.config` on the node or the graph, and no ACP agent in the run settings | `attractor.acp_requires_command` |
 | `acp.command` and `acp.config` both set on a node or on the graph | `attractor.acp_both` |
 | an `acp.command` that is empty or has unbalanced quotes | `attractor.bad_acp_command` |
 | an `acp.config` that is not a JSON object with a non-empty `command` | `attractor.bad_acp_config` |
-| `acp.command` or `acp.config` on a prompt node, or on an agent that runs on the API | `attractor.backend_options` |
-| an agent on `backend="acp"` that sets `model`, `provider`, `reasoning_effort`, `max_tokens` or `speed` itself (a stylesheet's value does not count) | `attractor.acp_api_only_attributes` |
+| `acp.command` or `acp.config` on an agent or prompt node that runs on the API | `attractor.backend_options` |
+| an agent or prompt node on `backend="acp"` that sets `model`, `provider`, `reasoning_effort`, `max_tokens` or `speed` itself (a stylesheet's value does not count) | `attractor.acp_api_only_attributes` |
+| the same, when only the run settings' default backend (`RunSettings::agent`) puts the node on ACP: the attributes are dropped | `attractor.acp_default_ignores_attributes` (warning) |
 | with a model client at `Runtime::check`: a model, provider, or chain entry the catalog cannot resolve (see "Model resolution at admission") | `attractor.model.unknown` |
 | with a model client at `Runtime::check`: a `[run.model.fallbacks]` table that is malformed or keyed by a provider | `attractor.model.fallbacks` |
 
@@ -1581,12 +1679,12 @@ file, and a run directory that does not decode, at exit 2 before any work.
 Rejected by both: legacy-dialect attributes (`unsupported.legacy_dialect`), a bare-number
 `timeout`, an `outcome=` value outside the four outcomes
 (`unsupported.outcome_value`), the legacy `acp_command`, an import Fabro's
-transform refuses (`attractor.import`), `backend="acp"` on a prompt node, a human
+transform refuses (`attractor.import`), a human
 gate with no edges, a `for_each` template that is not an LLM node, structural
 mistakes (no start, no exit, unreachable nodes), a node with only conditional
 edges (`attractor.all_conditional_edges`), a node with both `script` and
 `prompt` (`attractor.script_prompt_conflict`), `for_each` off a parallel node
-(`attractor.for_each.not_parallel`), an ACP agent with no agent named or with
+(`attractor.for_each.not_parallel`), an ACP node with no agent named or with
 API-only attributes (`attractor.acp_requires_command`,
 `attractor.acp_api_only_attributes`), and the `workflow.toml` keys
 Fabro's parser refuses (`unsupported.workflow_toml.key`). [`LINTS.md`](LINTS.md)

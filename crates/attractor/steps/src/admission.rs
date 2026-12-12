@@ -4,8 +4,8 @@
 //! Fabro resolves every model selector to a concrete provider and model
 //! against the eligible providers when a run is created, and persists the
 //! result. Petri does the same at `Runtime::check`, through this pass, when
-//! the `PebbleClient` capability is installed: every `attractor/agent` node
-//! on the API backend and every `attractor/prompt` node gets the plan the
+//! the `PebbleClient` capability is installed: every `attractor/agent` and
+//! `attractor/prompt` node on the API backend gets the plan the
 //! stage would have built at its first firing ([`crate::fallback`]), written
 //! on its config as a [`FrozenPlan`] under [`PLAN_KEY`], with `model` and
 //! `provider` replaced by the original route's concrete values and the
@@ -81,8 +81,8 @@ pub fn resolve_graph(client: &Client, graph: &mut Graph) -> Vec<AdmissionProblem
                 let table = config.remove(FALLBACKS_KEY).unwrap_or(Value::Null);
                 tables.check(&table);
             }
-        } else if node.step.kind == PROMPT_KIND
-            || (node.step.kind == AGENT_KIND && backend_of(config) == AgentBackend::Api)
+        } else if (node.step.kind == PROMPT_KIND || node.step.kind == AGENT_KIND)
+            && backend_of(config) == AgentBackend::Api
         {
             tables.resolve_node(&name, config);
         }
