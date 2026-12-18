@@ -21,6 +21,8 @@ pub use frontend_attractor::hooks::{
 use ir::Value;
 use serde::Deserialize;
 
+use crate::acp_agents::{AgentRef, AgentTable, ResolvedAgent};
+
 /// The `CompileInputs` variable a host sets to the text of its
 /// `~/.fabro/settings.toml`, when the run has one. The file is outside the
 /// repository, so lowering never reads it by itself.
@@ -87,8 +89,10 @@ struct Entry {
     agent:           Option<String>,
     /// A Petri extension on prompt and agent hooks: `api` or `acp`.
     backend:         Option<String>,
-    /// A Petri extension: the hook's ACP agent, `{ command = "..." }` or
-    /// `{ config = { command = "...", args = [...], env = {...} } }`.
+    /// A Petri extension: the hook's ACP agent, `{ command = "..." }`,
+    /// `{ config = { command = "...", args = [...], env = {...} } }` or
+    /// `{ id = "<catalog id>" }`, with the agent's default `model` and
+    /// `reasoning_effort` beside it.
     acp:             Option<toml::Value>,
 }
 
@@ -356,39 +360,31 @@ fn resolve(
 }
 
 /// A hook's `acp` table as a step's `acp` value: `{ command = "line" }` is
-/// `{"command": "line"}`, `{ config = {...} }` is `{"config": {...}}`, one
-/// of the two. The command line must split; the config needs a non-empty
+/// `{"command": "line"}`, `{ config = {...} }` is `{"config": {...}}`, and
+/// `{ id = "..." }` stays `{"id": "..."}` until the run default is applied
+/// (`agent_backend::apply_to_hooks` resolves it against the host's catalog);
+/// one of the three. The agent's default `model` and `reasoning_effort` ride
+/// beside it. The command line must split; the config needs a non-empty
 /// `command` (the step checks the rest of the stdio shape when it starts
 /// the agent).
 pub(crate) fn acp_agent(value: &toml::Value) -> Result<Value, String> {
     let Some(table) = value.as_table() else {
-        return Err("must be a table with `command` or `config`".into());
+        return Err("must be a table with `command`, `config` or `id`".into());
     };
-    if let Some(key) = table
-        .keys()
-        .find(|key| !matches!(key.as_str(), "command" | "config"))
-    {
-        return Err(format!("takes `command` or `config`, not `{key}`"));
-    }
-    match (table.get("command"), table.get("config")) {
-        (Some(toml::Value::String(line)), None) => match shlex::split(line.trim()) {
-            Some(words) if !words.is_empty() => Ok(serde_json::json!({ "command": line })),
-            _ => Err("`command` must be a non-empty command line with balanced quotes".into()),
-        },
-        (None, Some(config @ toml::Value::Table(inner))) => {
-            let named = inner
-                .get("command")
-                .and_then(toml::Value::as_str)
-                .is_some_and(|command| !command.trim().is_empty());
-            if !named {
-                return Err("`config` needs a non-empty `command`".into());
-            }
-            let json = serde_json::to_value(config).map_err(|e| e.to_string())?;
-            Ok(serde_json::json!({ "config": json }))
-        }
-        (Some(_), Some(_)) => Err("sets both `command` and `config`".into()),
-        _ => Err("must set `command` (a string) or `config` (a table)".into()),
-    }
+    let table = AgentTable::read(table)?;
+    let acp = match table.agent {
+        None => return Err("must set `command` (a string), `config` (a table) or `id`".into()),
+        Some(AgentRef::Inline(acp)) => acp,
+        Some(AgentRef::Catalog(id)) => serde_json::json!({ "id": id }),
+    };
+    let agent = ResolvedAgent {
+        acp:              Some(acp),
+        model:            table.model,
+        reasoning_effort: table.reasoning_effort,
+    };
+    agent
+        .hook_value()
+        .ok_or_else(|| "names no agent".to_owned())
 }
 
 /// Fabro's `effective_name`: the event, then the first twenty characters of

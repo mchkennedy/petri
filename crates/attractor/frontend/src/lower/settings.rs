@@ -56,13 +56,22 @@ pub struct RunSettings {
 /// prompted fan-ins and hooks), the lowest precedence: a graph `backend`,
 /// a stylesheet rule and a node attribute each override it. `acp` is the
 /// ACP agent in a step's `acp` shape (`{"command": [...]}` or `{"config":
-/// {...}}`), the lowest-precedence agent for any LLM use on ACP.
+/// {...}}`), the lowest-precedence agent for any LLM use on ACP. `model`
+/// and `reasoning_effort` are that agent's defaults: they apply to a stage
+/// that runs on this agent and names neither itself, never to a stage whose
+/// node or graph names its own agent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentDefault {
     /// `"api"` or `"acp"`, validated by the host frontend; `None` leaves the
     /// API.
-    pub backend: Option<String>,
-    pub acp:     Option<Value>,
+    pub backend:          Option<String>,
+    pub acp:              Option<Value>,
+    /// The agent's default model, below a node's `model`, a stylesheet rule
+    /// and the graph's `default_model`.
+    pub model:            Option<String>,
+    /// The agent's default reasoning effort, below a node's
+    /// `reasoning_effort` and a stylesheet rule.
+    pub reasoning_effort: Option<String>,
 }
 
 /// `[run.clone]`, with Fabro's defaults: enabled, 100 commits of history.

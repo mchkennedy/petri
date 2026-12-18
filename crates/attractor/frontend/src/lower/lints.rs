@@ -45,14 +45,14 @@ const HANDLER_SPECIFIC: &[(&str, &[Kind])] = &[
     ("review_target", &[Kind::Human]),
 ];
 
-/// The attributes only the API backend reads (Fabro's `backend_valid`).
-pub(super) const API_ONLY_ATTRS: &[&str] = &[
-    "model",
-    "provider",
-    "reasoning_effort",
-    "max_tokens",
-    "speed",
-];
+/// The attributes only the API backend reads (Fabro's `backend_valid`,
+/// less `model` and `reasoning_effort`, which an ACP stage selects on its
+/// agent's session).
+pub(super) const API_ONLY_ATTRS: &[&str] = &["provider", "max_tokens", "speed"];
+
+/// What `[run.model]` and the API's request controls put on an LLM stage's
+/// config. None of it reaches an ACP stage.
+pub(super) const API_ONLY_CONFIG: &[&str] = &["provider", "max_tokens", "speed", "fallbacks"];
 
 /// `cd` into an absolute path, anywhere in a script.
 static CD_ABSOLUTE: LazyLock<Regex> =
@@ -257,8 +257,10 @@ pub(super) fn script_absolute_cd(node: &NodeDecl, script: &str, diags: &mut Diag
 }
 
 /// Fabro's `backend_valid`, the ACP clauses: an agent on `backend="acp"`
-/// does not read the API-only attributes. An attribute the stylesheet wrote
-/// (`styled`, as `(node, property)`) is not the node's own and is skipped.
+/// does not read the API-only attributes (`provider`, `max_tokens`,
+/// `speed`); its `model` and `reasoning_effort` are selected on the agent's
+/// session. An attribute the stylesheet wrote (`styled`, as `(node,
+/// property)`) is not the node's own and is skipped.
 pub(super) fn acp_api_only_attributes(
     node: &NodeDecl,
     styled: &HashSet<(String, String)>,
@@ -289,20 +291,20 @@ pub(super) fn acp_api_only_attributes(
             span,
             format!(
                 "node `{}` runs on the run's default `backend=\"acp\"` (`[run.agent] backend`), \
-                 which ignores {list}; the ACP agent chooses its own model",
+                 which ignores {list}; an ACP stage takes `model` and `reasoning_effort` only",
                 node.id
             ),
         )
         .with_hint(format!(
-            "set `backend=\"api\"` on the node to run it on {list}, or remove them"
+            "set `backend=\"api\"` on the node to run it with {list}, or remove them"
         ))
     } else {
         Diagnostic::error(
             "attractor.acp_api_only_attributes",
             span,
             format!(
-                "node `{}` runs on `backend=\"acp\"`, which does not read {list}; the ACP agent \
-                 chooses its own model",
+                "node `{}` runs on `backend=\"acp\"`, which does not read {list}; an ACP stage \
+                 takes `model` and `reasoning_effort` only",
                 node.id
             ),
         )

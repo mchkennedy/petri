@@ -28,7 +28,10 @@
 //! turn and each repair turn a further prompt in the same session. The
 //! session is tool-free (every permission request is rejected), runs no
 //! fallback plan, asks for no response format and reads no project memory
-//! (the agent loads its own); its usage is the prompt's.
+//! (the agent loads its own); its usage is the prompt's. The node's `model`
+//! and `reasoning_effort` are selected on the session before its first
+//! turn ([`crate::acp`]), and what the agent reports in effect is on the
+//! completed event and the output.
 //!
 //! The step emits two `StepEvent::Custom` payloads a host can map onto
 //! Fabro's `stage.prompt` and `prompt.completed` events, each with a stable
@@ -56,7 +59,7 @@ use steps::{Step, StepCtx};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::acp::{self, AgentCommand, EnvValue};
+use crate::acp::{self, AgentCommand, Effective, EnvValue, Selection};
 use crate::agent::backend::{AgentError, Prompt as AgentPrompt, Session, open_acp, spawn_acp};
 use crate::agent::{self, AgentBackend};
 use crate::blobs::{self, OutputStore};
@@ -79,8 +82,11 @@ const LAST_RESPONSE_CHARS: usize = 200;
 pub const PROMPT_EVENT: &str = "attractor.prompt";
 
 /// The `kind` of the `StepEvent::Custom` payload emitted after the last
-/// model call: `{ kind, node, firing, attempt, model, outcome, response,
-/// calls, repairs, usage, duration_ms }`; `usage` is lithos-llm's `Usage`.
+/// model call: `{ kind, node, firing, attempt, backend, model, agent,
+/// outcome, response, calls, repairs, usage, duration_ms }`; `usage` is
+/// lithos-llm's `Usage`. On ACP `model` is the model the agent reports in
+/// effect (`null` when it reports none) and the event carries
+/// `reasoning_effort` the same way.
 pub const COMPLETED_EVENT: &str = "attractor.prompt.completed";
 
 #[derive(Debug, Deserialize)]
@@ -89,96 +95,103 @@ pub struct PromptConfig {
     /// The API (the default) or an ACP agent: the lowering writes `backend`
     /// when the node, the stylesheet, the graph or the run settings name one.
     #[serde(default = "api_backend")]
-    pub backend:              AgentBackend,
+    pub backend: AgentBackend,
     /// The ACP agent (`{command}` or `{config}`) of a prompt on
     /// `backend="acp"`.
     #[serde(default)]
-    pub acp:                  Option<Value>,
+    pub acp: Option<Value>,
     /// The workflow environment's secret references, resolved when the ACP
     /// agent starts.
     #[serde(default)]
-    pub env:                  BTreeMap<String, EnvValue>,
-    pub label:                String,
-    pub node:                 String,
+    pub env: BTreeMap<String, EnvValue>,
+    pub label: String,
+    pub node: String,
     #[serde(default)]
-    pub kind:                 Option<String>,
+    pub kind: Option<String>,
     #[serde(default)]
-    pub goal:                 String,
+    pub goal: String,
     #[serde(default)]
-    pub prompt:               String,
+    pub prompt: String,
     #[serde(default)]
-    pub model:                Option<String>,
+    pub model: Option<String>,
     #[serde(default)]
-    pub provider:             Option<String>,
+    pub provider: Option<String>,
     #[serde(default)]
-    pub reasoning_effort:     Option<String>,
+    pub reasoning_effort: Option<String>,
+    /// The node named `model` itself (not a stylesheet, the graph or the
+    /// agent's default): an ACP agent that cannot take it fails the stage.
     #[serde(default)]
-    pub fidelity:             Option<String>,
+    pub model_explicit: bool,
+    /// The node named `reasoning_effort` itself.
     #[serde(default)]
-    pub default_fidelity:     Option<String>,
+    pub reasoning_effort_explicit: bool,
     #[serde(default)]
-    pub thread_id:            Option<String>,
+    pub fidelity: Option<String>,
     #[serde(default)]
-    pub default_thread:       Option<String>,
+    pub default_fidelity: Option<String>,
     #[serde(default)]
-    pub classes:              Vec<String>,
+    pub thread_id: Option<String>,
     #[serde(default)]
-    pub incoming:             Value,
+    pub default_thread: Option<String>,
     #[serde(default)]
-    pub branch:               bool,
+    pub classes: Vec<String>,
+    #[serde(default)]
+    pub incoming: Value,
+    #[serde(default)]
+    pub branch: bool,
     /// Fabro's `project_memory`: the working directory's project documents,
     /// loaded by Pebble's loader within its budget, become the system prompt.
     /// Default true.
     #[serde(default = "default_true")]
-    pub project_memory:       bool,
+    pub project_memory: bool,
     #[serde(default)]
-    pub speed:                Option<String>,
+    pub speed: Option<String>,
     #[serde(default)]
-    pub max_tokens:           Option<i64>,
+    pub max_tokens: Option<i64>,
     /// `[run.model.fallbacks]` as lowered. Absent once admission resolved
     /// them.
     #[serde(default)]
-    pub fallbacks:            BTreeMap<String, Vec<String>>,
+    pub fallbacks: BTreeMap<String, Vec<String>>,
     /// The plan admission froze for this node (`crate::admission`). Absent
     /// when the graph was admitted without a catalog; the node then builds
     /// its own.
     #[serde(default)]
-    pub plan:                 Option<FrozenPlan>,
+    pub plan: Option<FrozenPlan>,
     #[serde(default)]
-    pub stages:               Value,
+    pub stages: Value,
     #[serde(default)]
-    pub output_schema:        Option<Value>,
+    pub output_schema: Option<Value>,
     #[serde(default = "default_output_retries")]
-    pub output_retries:       u64,
+    pub output_retries: u64,
     #[serde(default)]
-    pub on_failure:           Option<Policy>,
+    pub on_failure: Option<Policy>,
     #[serde(default)]
     pub on_retries_exhausted: Option<Policy>,
     #[serde(default, rename = "routes")]
-    pub explicit_routes:      Option<ExplicitRoutes>,
+    pub explicit_routes: Option<ExplicitRoutes>,
     #[serde(default)]
-    pub timeout_ms:           Option<u64>,
+    pub timeout_ms: Option<u64>,
     #[serde(default)]
-    pub kv:                   Value,
+    pub kv: Value,
     /// A `for_each` branch's item, rendered as fenced untrusted data by the
     /// branch step. Appended after the prompt, as Fabro appends it.
     #[serde(default)]
-    pub item_data:            Option<String>,
+    pub item_data: Option<String>,
     #[serde(default)]
-    pub nodes:                Value,
+    pub nodes: Value,
     /// A prompted fan-in: the branch source node ids, in edge order.
     #[serde(default)]
-    pub sources:              Vec<String>,
+    pub sources: Vec<String>,
     /// A prompted fan-in: the ordered branch results the barrier collected.
     #[serde(default)]
-    pub branch_results:       Value,
+    pub branch_results: Value,
     /// A prompted fan-in: the parallel node it joins, for `parallel_complete`.
     #[serde(default)]
-    pub fork:                 Option<String>,
+    pub fork: Option<String>,
     /// The joined parallel node's agent permissions, for its
     /// `parallel_complete` agent hooks.
     #[serde(default)]
-    pub fork_permissions:     crate::AgentPermissions,
+    pub fork_permissions: crate::AgentPermissions,
 }
 
 fn default_output_retries() -> u64 {
@@ -437,24 +450,35 @@ impl Step for PromptStep {
             })))
             .await;
         let (firing, attempt) = (ctx.firing, ctx.attempt);
-        let completed =
-            |outcome: &str, response: Option<&str>, calls: u64, repairs: u64, usage: &Usage| {
-                StepEvent::Custom(json!({
-                    "kind": COMPLETED_EVENT,
-                    "node": config.node,
-                    "firing": firing,
-                    "attempt": attempt,
-                    "backend": backend_name,
-                    "model": selector,
-                    "agent": agent,
-                    "outcome": outcome,
-                    "response": response,
-                    "calls": calls,
-                    "repairs": repairs,
-                    "usage": usage,
-                    "duration_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                }))
-            };
+        // On the API the model is the selector the plan started on; on ACP
+        // it is what the agent reports in effect once the session opened,
+        // with its effort beside it.
+        let completed = |outcome: &str, response: Option<&str>, tally: &Tally| {
+            let effective = tally.acp.as_ref();
+            let model = selector
+                .as_ref()
+                .or_else(|| effective.and_then(|effective| effective.model.as_ref()));
+            let mut event = json!({
+                "kind": COMPLETED_EVENT,
+                "node": config.node,
+                "firing": firing,
+                "attempt": attempt,
+                "backend": backend_name,
+                "model": model,
+                "agent": agent,
+                "outcome": outcome,
+                "response": response,
+                "calls": tally.turns,
+                "repairs": tally.repairs,
+                "usage": tally.usage,
+                "duration_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            });
+            if agent.is_some() {
+                event["reasoning_effort"] =
+                    json!(effective.and_then(|effective| effective.reasoning_effort.as_ref()));
+            }
+            StepEvent::Custom(event)
+        };
         let mut tally = Tally::default();
         let answered = match &mut backend {
             Backend::Api { client, .. } => {
@@ -485,20 +509,14 @@ impl Step for PromptStep {
             }) => {
                 let _ = ctx
                     .logs
-                    .send(completed(
-                        "failed",
-                        response.as_deref(),
-                        tally.turns,
-                        tally.repairs,
-                        &tally.usage,
-                    ))
+                    .send(completed("failed", response.as_deref(), &tally))
                     .await;
                 let mut outcome = fail(message, &class);
                 outcome.metrics = metrics(started, &tally);
                 return outcome;
             }
         };
-        let (turns, repairs) = (tally.turns, tally.repairs);
+        let turns = tally.turns;
 
         let mut stage = Stage::new(StageOutcome::Succeeded, on_failure)
             .with_routing(routes.clone(), kv.clone())
@@ -511,6 +529,17 @@ impl Step for PromptStep {
         if let Some(agent) = &agent {
             stage.output.insert("agent".into(), json!(agent));
             stage.output.insert("backend".into(), json!(backend_name));
+        }
+        // What the ACP agent ran on, when it says.
+        if let Some(effective) = &tally.acp {
+            if let Some(model) = &effective.model {
+                stage.output.insert("model".into(), json!(model));
+            }
+            if let Some(effort) = &effective.reasoning_effort {
+                stage
+                    .output
+                    .insert("reasoning_effort".into(), json!(effort));
+            }
         }
         if !config.sources.is_empty() {
             stage.output.insert("sources".into(), json!(config.sources));
@@ -560,13 +589,7 @@ impl Step for PromptStep {
         }
         let _ = ctx
             .logs
-            .send(completed(
-                stage.outcome.as_str(),
-                Some(&text),
-                turns,
-                repairs,
-                &tally.usage,
-            ))
+            .send(completed(stage.outcome.as_str(), Some(&text), &tally))
             .await;
         let mut outcome = stage.into_outcome(&config.node);
         outcome.metrics = metrics(started, &tally);
@@ -657,6 +680,8 @@ struct Tally {
     /// The backend's own metrics beside `prompt.*`: an ACP session's
     /// `acp.turns`, `acp.usage` and `acp.context`.
     extra:   BTreeMap<SmolStr, Value>,
+    /// The model and effort an ACP session ran on, once it opened.
+    acp:     Option<Effective>,
 }
 
 /// Why a prompt did not produce an answer that meets its contract.
@@ -811,13 +836,19 @@ async fn acp_turns(
     contract: &Contract,
     tally: &mut Tally,
 ) -> Result<(Parsed, String), Ended> {
-    if config.model.is_some() || config.provider.is_some() || config.reasoning_effort.is_some() {
-        tracing::warn!(node = %config.node, "the ACP command owns model selection; model, provider and reasoning_effort are observer metadata");
-    }
     let mut client = spawn_acp(command, ctx).await?;
     client.deny_tools("a prompt node runs no tools");
-    let mut session = open_acp(client, ctx).await?;
+    let selection = Selection::new(
+        config.model.as_deref(),
+        config.model_explicit,
+        config.reasoning_effort.as_deref(),
+        config.reasoning_effort_explicit,
+    );
+    let mut session = open_acp(client, ctx, &selection).await?;
     let result = acp_session_turns(config, ctx, &mut session, prompt, contract, tally).await;
+    // Read after the turns: an agent may push its options once the session
+    // is open (`config_option_update`).
+    tally.acp = session.acp_effective();
     if let Some(usage) = session.acp_usage() {
         tally.usage = usage;
     }

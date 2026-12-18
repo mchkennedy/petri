@@ -300,11 +300,12 @@ impl Ctx<'_> {
         }
         let is_prompt = kind != Kind::Agent;
         let (backend, source) = self.backend_of(node, workflow);
-        // Fabro's `backend_valid`: an ACP agent reads no API-only attribute.
-        // A prompt node and a prompted fan-in run on ACP too: one tool-free
-        // agent session per firing. A node on ACP only by the run settings'
-        // default was written for any backend, so its API-only attributes
-        // are ignored with a warning rather than refused.
+        // Fabro's `backend_valid`: an ACP agent reads no API-only attribute
+        // (`provider`, `max_tokens`, `speed`). A prompt node and a prompted
+        // fan-in run on ACP too: one tool-free agent session per firing. A
+        // node on ACP only by the run settings' default was written for any
+        // backend, so its API-only attributes are ignored with a warning
+        // rather than refused.
         let acp_backend = backend.as_deref() == Some("acp");
         let defaulted = acp_backend && source == BackendSource::Settings;
         if !is_prompt {
@@ -338,9 +339,19 @@ impl Ctx<'_> {
             }
             config.insert("backend".into(), Value::String(backend));
         }
-        for key in ["model", "provider", "reasoning_effort"] {
-            if let Some(value) = node.attrs.text(key) {
-                config.insert(key.into(), Value::String(value));
+        // An ACP stage's model and effort are its agent's to run: the
+        // node's, the stylesheet's, the graph's `default_model`, then the
+        // defaults of the settings' agent when the stage runs on it. Nothing
+        // of `[run.model]` or the launch's model reaches it.
+        let settings_agent = acp_backend && self.acp(node, workflow, &mut config);
+        if acp_backend {
+            self.acp_model(node, workflow, settings_agent, defaulted, &mut config);
+        }
+        if !acp_backend {
+            for key in ["model", "provider", "reasoning_effort"] {
+                if let Some(value) = node.attrs.text(key) {
+                    config.insert(key.into(), Value::String(value));
+                }
             }
         }
         // The launch's model choice, below the node (its attributes and
@@ -348,7 +359,7 @@ impl Ctx<'_> {
         // names its own model leaves its provider to the node and the
         // defaults, so the launch's provider never pairs with a model the
         // node chose.
-        if !config.contains_key("model") {
+        if !acp_backend && !config.contains_key("model") {
             let launch = &self.settings.model_override;
             if let Some(model) = &launch.name {
                 config.insert("model".into(), Value::String(model.clone()));
@@ -360,7 +371,8 @@ impl Ctx<'_> {
             }
         }
         // The graph's defaults, then the run settings' model defaults.
-        if !config.contains_key("model")
+        if !acp_backend
+            && !config.contains_key("model")
             && let Some(model) = workflow
                 .attrs
                 .text("default_model")
@@ -368,7 +380,8 @@ impl Ctx<'_> {
         {
             config.insert("model".into(), Value::String(model));
         }
-        if !config.contains_key("provider")
+        if !acp_backend
+            && !config.contains_key("provider")
             && let Some(provider) = workflow
                 .attrs
                 .text("default_provider")
@@ -376,7 +389,8 @@ impl Ctx<'_> {
         {
             config.insert("provider".into(), Value::String(provider));
         }
-        if !config.contains_key("reasoning_effort")
+        if !acp_backend
+            && !config.contains_key("reasoning_effort")
             && let Some(effort) = self.settings.model.reasoning_effort.clone()
         {
             config.insert("reasoning_effort".into(), Value::String(effort));
@@ -416,9 +430,8 @@ impl Ctx<'_> {
             );
         }
         let sets_acp = node.attrs.contains("acp.command") || node.attrs.contains("acp.config");
-        if acp_backend {
-            self.acp(node, workflow, &mut config);
-        } else if sets_acp
+        if !acp_backend
+            && sets_acp
             && matches!(
                 config.get("backend").and_then(Value::as_str),
                 None | Some("api")
@@ -444,8 +457,12 @@ impl Ctx<'_> {
                 config.insert("env".into(), Value::Object(env));
             }
         }
-        if defaulted {
-            for key in lints::API_ONLY_ATTRS {
+        // The API's own request shape never reaches an ACP stage: a
+        // `provider` or `speed` a stylesheet or `[run.model]` wrote, the
+        // fallback chains, and the attributes a defaulted node was warned
+        // about.
+        if acp_backend {
+            for key in lints::API_ONLY_CONFIG {
                 config.remove(*key);
             }
         }
@@ -508,14 +525,22 @@ impl Ctx<'_> {
     /// The ACP agent of a node on `backend="acp"`, from the node, else the
     /// graph, else the run settings (`[run.agent.acp]`). Command and config
     /// are one choice: a node setting either inherits neither from the graph.
-    /// Naming no agent is an error.
-    fn acp(&mut self, node: &NodeDecl, workflow: &Workflow, config: &mut Map<String, Value>) {
+    /// Naming no agent is an error. Returns whether the agent is the
+    /// settings' one, whose model defaults then apply.
+    fn acp(
+        &mut self,
+        node: &NodeDecl,
+        workflow: &Workflow,
+        config: &mut Map<String, Value>,
+    ) -> bool {
+        let mut from_settings = false;
         let agent = if node.attrs.contains("acp.command") || node.attrs.contains("acp.config") {
             self.acp_agent(&node.attrs, &format!("node `{}`", node.id), &node.span)
         } else if workflow.attrs.contains("acp.command") || workflow.attrs.contains("acp.config") {
             // The graph's pair was diagnosed once, at the graph.
             self.graph_acp.clone()
         } else if let Some(agent) = &self.settings.agent.acp {
+            from_settings = true;
             Some(agent.clone())
         } else {
             lints::acp_requires_command(node, &mut self.diags);
@@ -523,6 +548,53 @@ impl Ctx<'_> {
         };
         if let Some(agent) = agent {
             config.insert("acp".into(), agent);
+        }
+        from_settings
+    }
+
+    /// The model and reasoning effort an ACP stage asks its agent for. The
+    /// model: the node's `model` (its own attribute is explicit, a
+    /// stylesheet rule's is not), else the graph's `default_model`, else the
+    /// settings agent's default when the stage runs on that agent. The
+    /// effort: the node's `reasoning_effort`, explicit the same way, else
+    /// the settings agent's default. An explicit value must apply when the
+    /// stage runs; any other is a default the agent may not offer. A node
+    /// on ACP only by the run settings' default (`defaulted`) was written
+    /// for any backend, so its own values are defaults too: a model name
+    /// meant for the API must not fail the stage on an agent.
+    fn acp_model(
+        &self,
+        node: &NodeDecl,
+        workflow: &Workflow,
+        settings_agent: bool,
+        defaulted: bool,
+        config: &mut Map<String, Value>,
+    ) {
+        let default = &self.settings.agent;
+        let own = |key: &str| {
+            let value = node
+                .attrs
+                .text(key)
+                .filter(|value| !value.trim().is_empty())?;
+            let styled = self.styled.contains(&(node.id.clone(), key.to_owned()));
+            Some((value, !styled && !defaulted))
+        };
+        let agent_default = |value: &Option<String>| value.clone().filter(|_| settings_agent);
+        let model = own("model")
+            .or_else(|| Some((workflow.attrs.text("default_model")?, false)))
+            .or_else(|| Some((agent_default(&default.model)?, false)));
+        let effort = own("reasoning_effort")
+            .or_else(|| Some((agent_default(&default.reasoning_effort)?, false)));
+        for (key, flag, chosen) in [
+            ("model", "model_explicit", model),
+            ("reasoning_effort", "reasoning_effort_explicit", effort),
+        ] {
+            if let Some((value, explicit)) = chosen {
+                config.insert(key.into(), Value::String(value));
+                if explicit {
+                    config.insert(flag.into(), Value::Bool(true));
+                }
+            }
         }
     }
 

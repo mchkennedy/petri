@@ -1,0 +1,9 @@
+id = "acp-model-selection"
+title = "An ACP stage selects its model and reasoning effort"
+scenarios = ["*"]
+bundles = ["*"]
+fabro = "The ACP command owns its model: a stage's `model` and `reasoning_effort` do not reach the ACP agent."
+petri = "An agent node, prompt node, prompted fan-in or hook on ACP selects its `model` and `reasoning_effort` on the session before the first prompt (`session/set_config_option`, or `session/set_model` for an agent that lists `models` only). The model comes from the node, a stylesheet, the graph's `default_model`, then the settings agent's default; the effort from the node, a stylesheet, then the settings agent's default. `[run.model]` and the launch model never reach an ACP stage. A value the node itself names, on a stage whose node, stylesheet or graph names `backend=\"acp\"`, that the agent does not offer fails the stage with class `acp_model_unavailable` (a node on ACP only by the run settings' default was written for any backend, so its own values are defaults); any other unavailable value is a warning (`attractor.acp.model.warning`) and the agent keeps its own. The values in force are recorded (`attractor.acp.model`, the stage output's `model` and `reasoning_effort`)."
+user_visible_effect = "A workflow that sets `model` or `reasoning_effort` on an ACP stage loads and runs that model on Petri; `provider`, `speed` and `max_tokens` on a stage that names ACP are still refused."
+reason = "Operators who run stages through an ACP agent need the same per-stage model choice an API stage has."
+acceptance = "No differential scenario sets `model` or `reasoning_effort` on an ACP stage against an agent that offers a selection; retire when the pinned Fabro selects the model on ACP."

@@ -20,6 +20,7 @@
 //! (`crates/attractor/FORMAT.md`). `crates/fabro/FORMAT.md` says how each
 //! file section lowers.
 
+pub mod acp_agents;
 mod agent_backend;
 mod agent_permissions;
 pub mod fallbacks;
@@ -34,6 +35,7 @@ use std::collections::BTreeMap;
 use std::mem;
 use std::path::{Component, Path, PathBuf};
 
+pub use acp_agents::ACP_AGENT_CATALOG_VAR;
 use frontend::{
     CompileInputs, Diagnostics, FileSource, Frontend, LaunchSettings, Lowered, NoFiles,
     WorkspaceRetention,
@@ -72,14 +74,21 @@ pub fn load(file: &str, text: &str, files: &dyn FileSource, inputs: &CompileInpu
     settings.launch = LaunchModel::from_inputs(inputs);
     settings.launch.fill_defaults(&mut settings.run.model);
     settings.run.model_override = settings.launch.model_override();
+    let acp_agents = acp_agents::AcpAgentCatalog::bound(inputs, &mut diags);
     settings.run.agent = agent_backend::resolve(
         files,
         inputs,
         mem::take(&mut settings.agent_backend),
+        acp_agents.as_ref(),
         &mut diags,
     );
     settings.run.hooks = hooks::load(files, inputs, settings.hooks_text.as_ref(), &mut diags);
-    agent_backend::apply_to_hooks(&settings.run.agent, &mut settings.run.hooks, &mut diags);
+    agent_backend::apply_to_hooks(
+        &settings.run.agent,
+        &mut settings.run.hooks,
+        acp_agents.as_ref(),
+        &mut diags,
+    );
     settings.run.mcps = mcps::load(
         files,
         inputs,
@@ -130,10 +139,13 @@ pub struct Fabro {
     /// The host's user settings layer (`$FABRO_HOME/settings.toml`), bound
     /// as the `fabro.settings_toml` variable of every load that does not
     /// bind its own.
-    settings_toml:    Option<String>,
+    settings_toml:     Option<String>,
     /// The host's MCP catalog, bound as the `fabro.mcp_catalog_toml`
     /// variable the same way.
-    mcp_catalog_toml: Option<String>,
+    mcp_catalog_toml:  Option<String>,
+    /// The host's ACP agent catalog, bound as the
+    /// `fabro.acp_agent_catalog_toml` variable the same way.
+    acp_agent_catalog: Option<String>,
 }
 
 impl Fabro {
@@ -163,12 +175,24 @@ impl Fabro {
         self
     }
 
+    /// Carry the host's ACP agent catalog into every load: a TOML document
+    /// of `[agents.<id>]` tables, each naming an agent (`command` or
+    /// `config`) with its default `model` and `reasoning_effort`, which
+    /// `[run.agent.acp] id = "..."` and a hook's `acp = { id = "..." }`
+    /// resolve against ([`ACP_AGENT_CATALOG_VAR`]).
+    #[must_use]
+    pub fn with_acp_agent_catalog_toml(mut self, text: Option<String>) -> Self {
+        self.acp_agent_catalog = text;
+        self
+    }
+
     /// The host's layers, bound as compile variables of a load that does
     /// not bind them itself.
     fn bind(&self, inputs: &CompileInputs) -> Option<CompileInputs> {
         let unbound = [
             (SETTINGS_HOOKS_VAR, &self.settings_toml),
             (MCP_CATALOG_VAR, &self.mcp_catalog_toml),
+            (ACP_AGENT_CATALOG_VAR, &self.acp_agent_catalog),
         ]
         .into_iter()
         .filter_map(|(var, text)| Some((var, text.as_deref()?)))

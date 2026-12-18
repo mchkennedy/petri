@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
-use attractor_steps::acp::ENVELOPE_KIND;
+use attractor_steps::acp::{ENVELOPE_KIND, MODEL_EVENT};
 use attractor_steps::agent::THREAD_EVENT;
 use attractor_steps::hooks::{REPORT_EVENT, WARNING_EVENT};
 use attractor_steps::pebble::PebbleClient;
@@ -3082,17 +3082,29 @@ acp = {{ command = "python3 {}" }}
 
 /// `[run.agent] backend = "acp"` alone moves a run's prompt node, prompted
 /// fan-in and prompt hook onto the ACP agent `[run.agent.acp]` names: the
-/// run needs no model client, and the node attributes name no backend.
+/// run needs no model client, and the node attributes name no backend. The
+/// agent's default `model` and `reasoning_effort` reach every session that
+/// runs on it, the hook's included, below a node's own `model`.
 #[tokio::test]
 async fn the_settings_backend_default_runs_prompts_fan_ins_and_hooks_on_acp() {
+    const OPTIONS: &str = r#"[
+      {"id": "model", "name": "Model", "category": "model", "type": "select",
+       "currentValue": "default",
+       "options": [{"value": "default", "name": "Default"}, {"value": "sonnet", "name": "Sonnet"},
+                   {"value": "opus", "name": "Opus"}]},
+      {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+       "currentValue": "default",
+       "options": [{"value": "default", "name": "Default"}, {"value": "low", "name": "Low"}]}
+    ]"#;
     let dir = RunDir::new("settings-acp-default");
     let agent = scripted_agent(&dir);
     let record = dir.path().join("prompts.jsonl");
+    let sets = dir.path().join("sets.jsonl");
     let lowered = lower_all(
         r#"digraph W {
         start [shape=Mdiamond]
         exit [shape=Msquare]
-        p [shape=tab, prompt="Plan the work.", model="ignored-model"]
+        p [shape=tab, prompt="Plan the work.", model="opus", max_tokens="100"]
         fork [shape=component]
         a [shape=parallelogram, script="echo a > a.txt"]
         b [shape=parallelogram, script="echo b > b.txt"]
@@ -3111,6 +3123,8 @@ backend = "acp"
 
 [run.agent.acp]
 command = "python3 {}"
+model = "sonnet"
+reasoning_effort = "low"
 
 [[run.hooks]]
 name = "judge"
@@ -3121,6 +3135,7 @@ prompt = "Should this stage proceed?"
             agent.display()
         ),
     );
+    // `max_tokens` is the API's: ignored with a warning on a defaulted ACP.
     assert!(
         lowered
             .diagnostics
@@ -3136,6 +3151,8 @@ prompt = "Should this stage proceed?"
             r#"{"Hook prompt": "{\"ok\": true}", "Plan the work.": "The plan.", "Combine the results.": "Combined."}"#,
         ),
         ("ACP_PROMPTS_RECORD", record.to_str().expect("utf-8")),
+        ("ACP_CONFIG_OPTIONS", OPTIONS),
+        ("ACP_SET_RECORD", sets.to_str().expect("utf-8")),
     ]);
     let (report, customs) = run(&dir, graph, None).await;
     assert_eq!(
@@ -3165,4 +3182,50 @@ prompt = "Should this stage proceed?"
             .iter()
             .all(|(_, payload)| payload["backend"] == "acp")
     );
+    // Three sessions, each put on its model and effort before its turn: the
+    // hook's and the fan-in's on the agent's defaults, `p` on its own model
+    // with the agent's default effort.
+    let mut requested: Vec<String> = fs::read_to_string(&sets)
+        .expect("the agent recorded the set requests")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("JSON"))
+        .map(|r| {
+            format!(
+                "{}={}",
+                r["params"]["configId"].as_str().expect("id"),
+                r["params"]["value"].as_str().expect("value")
+            )
+        })
+        .collect();
+    requested.sort();
+    assert_eq!(requested, [
+        "effort=low",
+        "effort=low",
+        "effort=low",
+        "model=opus",
+        "model=sonnet",
+        "model=sonnet",
+    ]);
+    let selected = |node: &str| {
+        customs
+            .all()
+            .into_iter()
+            .find(|(n, v)| n == node && v["kind"] == MODEL_EVENT)
+            .unwrap_or_else(|| panic!("the model event of `{node}`"))
+            .1
+    };
+    assert_eq!(selected("p")["model"], "opus");
+    assert_eq!(selected("p")["reasoning_effort"], "low");
+    assert_eq!(selected("merge")["model"], "sonnet");
+    assert_eq!(output_of(&report, "p")["model"], "opus");
+    assert_eq!(output_of(&report, "merge")["model"], "sonnet");
+    assert_eq!(output_of(&report, "merge")["reasoning_effort"], "low");
+    // The hook's selection is among its agent's activity.
+    let hook_sets: Vec<Value> = customs
+        .hook_activity()
+        .into_iter()
+        .filter(|(_, payload)| payload.to_string().contains("session/set_config_option"))
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(hook_sets.len(), 2, "{hook_sets:?}");
 }
