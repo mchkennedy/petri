@@ -1964,14 +1964,15 @@ fn a_defaulted_acp_softens_api_only_attributes_but_not_permissions() {
         let config = &node(&graph, name).step.config;
         assert_eq!(config["backend"], "acp");
         assert_eq!(config["model"], "m", "{name}");
-        assert_eq!(config["model_explicit"], true, "{name}");
+        // Written for any backend: asked for, not required.
+        assert!(config.get("model_explicit").is_none(), "{name}");
         for key in ["provider", "speed", "max_tokens", "fallbacks"] {
             assert!(config.get(key).is_none(), "{name} keeps `{key}`: {config}");
         }
     }
     let a = &node(&graph, "a").step.config;
     assert_eq!(a["reasoning_effort"], "high");
-    assert_eq!(a["reasoning_effort_explicit"], true);
+    assert!(a.get("reasoning_effort_explicit").is_none());
     assert!(
         node(&graph, "p")
             .step
@@ -2100,9 +2101,16 @@ fn run_agent_acp_carries_the_agents_default_model_and_effort() {
             json!({ "command": "agent --acp" })
         );
     }
+    // The node is on ACP by the settings default, so its own values win
+    // without being required.
     assert_eq!(
         asked("own"),
-        (json!("node-model"), json!(true), json!("max"), json!(true))
+        (
+            json!("node-model"),
+            json!(false),
+            json!("max"),
+            json!(false)
+        )
     );
     assert_eq!(
         asked("sheet"),
