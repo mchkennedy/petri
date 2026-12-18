@@ -12,7 +12,7 @@ use std::{env, fs, process};
 use frontend::{CompileInputs, Frontend};
 use frontend_attractor::hooks;
 use frontend_attractor::kinds::COMMAND_KIND;
-use frontend_fabro::{Fabro, SETTINGS_HOOKS_VAR, load};
+use frontend_fabro::{ACP_AGENT_CATALOG_VAR, Fabro, SETTINGS_HOOKS_VAR, load};
 use serde_json::json;
 use support::*;
 
@@ -1933,9 +1933,11 @@ fn the_settings_backend_default_is_below_the_graph_stylesheet_and_node() {
 }
 
 /// A node on ACP only by the settings default was written for any backend:
-/// its API-only attributes warn and are dropped, where a node that names ACP
-/// itself is refused for them. Restricted permissions stay an error, with a
-/// hint that the node can choose the API.
+/// its `provider`, `speed` and `max_tokens` warn and are dropped, where a
+/// node that names ACP itself is refused for them; its `model` and
+/// `reasoning_effort` are the agent's to run, explicit as on any ACP node.
+/// Restricted permissions stay an error, with a hint that the node can
+/// choose the API.
 #[test]
 fn a_defaulted_acp_softens_api_only_attributes_but_not_permissions() {
     let source = dot(r#"
@@ -1949,32 +1951,40 @@ fn a_defaulted_acp_softens_api_only_attributes_but_not_permissions() {
         .iter()
         .filter(|d| d.code == "attractor.acp_default_ignores_attributes")
         .collect();
-    assert_eq!(warnings.len(), 2, "{:?}", lowered.diagnostics);
-    assert!(warnings.iter().all(|d| !d.is_error()));
-    assert!(
-        warnings[0].message.contains("`model`"),
-        "{}",
-        warnings[0].message
+    assert_eq!(warnings.len(), 1, "{:?}", lowered.diagnostics);
+    assert!(!warnings[0].is_error());
+    assert_eq!(
+        warnings[0].message,
+        "node `a` runs on the run's default `backend=\"acp\"` (`[run.agent] backend`), which \
+         ignores `provider`, `max_tokens`, `speed`; an ACP stage takes `model` and \
+         `reasoning_effort` only"
     );
     let graph = lowered.graph.expect("a defaulted ACP lowers");
     for name in ["a", "p"] {
         let config = &node(&graph, name).step.config;
         assert_eq!(config["backend"], "acp");
-        for key in [
-            "model",
-            "provider",
-            "reasoning_effort",
-            "speed",
-            "max_tokens",
-        ] {
+        assert_eq!(config["model"], "m", "{name}");
+        assert_eq!(config["model_explicit"], true, "{name}");
+        for key in ["provider", "speed", "max_tokens", "fallbacks"] {
             assert!(config.get(key).is_none(), "{name} keeps `{key}`: {config}");
         }
     }
+    let a = &node(&graph, "a").step.config;
+    assert_eq!(a["reasoning_effort"], "high");
+    assert_eq!(a["reasoning_effort_explicit"], true);
+    assert!(
+        node(&graph, "p")
+            .step
+            .config
+            .get("reasoning_effort")
+            .is_none()
+    );
 
-    // Named by the node, the graph or a stylesheet, it is still refused.
+    // Named by the node or the graph, an API-only attribute is still
+    // refused; `model` alone is not.
     for attrs in [
-        r#"a [prompt="w", backend="acp", model="m"]"#,
-        r#"graph [backend="acp"] a [prompt="w", model="m"]"#,
+        r#"a [prompt="w", backend="acp", provider="anthropic"]"#,
+        r#"graph [backend="acp"] a [prompt="w", speed="fast"]"#,
     ] {
         let lowered = with_settings(&dot(&format!("{attrs} start -> a -> exit")), ACP_DEFAULT);
         assert!(lowered.graph.is_none(), "{attrs}");
@@ -1986,15 +1996,26 @@ fn a_defaulted_acp_softens_api_only_attributes_but_not_permissions() {
             "{attrs}"
         );
     }
+    let graph = with_settings(
+        &dot(r#"graph [backend="acp"] a [prompt="w", model="m"] start -> a -> exit"#),
+        ACP_DEFAULT,
+    )
+    .graph
+    .expect("a model on an ACP node lowers");
+    assert_eq!(node(&graph, "a").step.config["model"], "m");
 
-    // A model the stylesheet wrote is ignored under any ACP, as before.
+    // A model the stylesheet wrote reaches the agent as a default, not as
+    // the node's own.
     let graph = with_settings(
         &dot(r#"graph [model_stylesheet="* { model: m; }"] a [prompt="w"] start -> a -> exit"#),
         ACP_DEFAULT,
     )
     .graph
     .expect("lowers");
-    assert_eq!(node(&graph, "a").step.config["backend"], "acp");
+    let styled = &node(&graph, "a").step.config;
+    assert_eq!(styled["backend"], "acp");
+    assert_eq!(styled["model"], "m");
+    assert!(styled.get("model_explicit").is_none());
 
     let lowered = with_settings(
         &dot(r#"a [prompt="w", permissions="read-only"] start -> a -> exit"#),
@@ -2019,6 +2040,371 @@ fn a_defaulted_acp_softens_api_only_attributes_but_not_permissions() {
     .graph
     .expect("the node chose the API");
     assert_eq!(node(&graph, "a").step.config["permissions"], "read-only");
+}
+
+/// `[run.agent.acp]` carries the agent's default `model` and
+/// `reasoning_effort`. They reach the stages that run on that agent, below
+/// the node, a stylesheet and the graph's `default_model`; `[run.model]` and
+/// the launch's `--model` are the API's and reach no ACP stage. The highest
+/// layer that names an agent wins whole; a layer above it that names none
+/// may still set either default.
+#[test]
+fn run_agent_acp_carries_the_agents_default_model_and_effort() {
+    let source = dot(r#"
+        graph [model_stylesheet=".sheet { model: sheet-model }"]
+        a [prompt="w"]
+        own [prompt="w", model="node-model", reasoning_effort="max"]
+        sheet [prompt="w", class="sheet"]
+        other [prompt="w", acp.command="node-agent"]
+        p [shape=tab, prompt="j"]
+        start -> a -> own -> sheet -> other -> p -> exit
+    "#);
+    let settings = "[run.agent]\nbackend = 'acp'\n\n[run.agent.acp]\ncommand = 'agent \
+                    --acp'\nmodel = 'opus'\nreasoning_effort = 'high'\nfabro_mcp = \
+                    'stdio'\n\n[run.model]\nname = 'run-model'\nprovider = \
+                    'anthropic'\n\n[run.model.controls]\nreasoning_effort = 'low'\nspeed = 'fast'\n";
+    let inputs = CompileInputs::new()
+        .with_var(SETTINGS_HOOKS_VAR, settings.to_owned())
+        .with_var(frontend::LAUNCH_MODEL_VAR, "launch-model".to_owned())
+        .with_var(frontend::LAUNCH_PROVIDER_VAR, "openai".to_owned());
+    let lowered = load("wf/workflow.fabro", &source, &files(&[]), &inputs);
+    let graph = lowered.graph.expect("lowers");
+    let asked = |name: &str| {
+        let config = &node(&graph, name).step.config;
+        for key in ["provider", "speed", "max_tokens", "fallbacks"] {
+            assert!(config.get(key).is_none(), "{name} {key}: {config}");
+        }
+        (
+            config.get("model").cloned().unwrap_or_default(),
+            config
+                .get("model_explicit")
+                .cloned()
+                .unwrap_or(json!(false)),
+            config.get("reasoning_effort").cloned().unwrap_or_default(),
+            config
+                .get("reasoning_effort_explicit")
+                .cloned()
+                .unwrap_or(json!(false)),
+        )
+    };
+    let null = serde_json::Value::Null;
+    for name in ["a", "p"] {
+        assert_eq!(
+            asked(name),
+            (json!("opus"), json!(false), json!("high"), json!(false)),
+            "{name}"
+        );
+        // Fabro's own key goes no further than the settings.
+        assert_eq!(
+            node(&graph, name).step.config["acp"],
+            json!({ "command": "agent --acp" })
+        );
+    }
+    assert_eq!(
+        asked("own"),
+        (json!("node-model"), json!(true), json!("max"), json!(true))
+    );
+    assert_eq!(
+        asked("sheet"),
+        (
+            json!("sheet-model"),
+            json!(false),
+            json!("high"),
+            json!(false)
+        )
+    );
+    // A node that names its own agent leaves the settings agent's defaults.
+    assert_eq!(
+        asked("other"),
+        (null.clone(), json!(false), null, json!(false))
+    );
+
+    // Layering: the project names the agent with its defaults; the workflow
+    // names none and overrides the model; the host's layer, below the
+    // project's agent, is not read.
+    let source = dot(r#"a [prompt="w"] start -> a -> exit"#);
+    let layered = files(&[
+        ("wf/workflow.toml", "[run.agent.acp]\nmodel = 'sonnet'\n"),
+        (
+            ".fabro/project.toml",
+            "[run.agent]\nbackend = 'acp'\n\n[run.agent.acp]\ncommand = \
+             'project-agent'\nreasoning_effort = 'medium'\n",
+        ),
+    ]);
+    let host = "[run.agent.acp]\ncommand = 'host-agent'\nmodel = 'host-model'\nreasoning_effort \
+                = 'host-effort'\n";
+    let graph = load(
+        "wf/workflow.fabro",
+        &source,
+        &layered,
+        &CompileInputs::new().with_var(SETTINGS_HOOKS_VAR, host.to_owned()),
+    )
+    .graph
+    .expect("lowers");
+    let config = &node(&graph, "a").step.config;
+    assert_eq!(config["acp"], json!({ "command": "project-agent" }));
+    assert_eq!(config["model"], "sonnet");
+    assert_eq!(config["reasoning_effort"], "medium");
+
+    // Defaults with no agent anywhere have nothing to travel with.
+    let graph = with_settings(
+        &dot(r#"a [prompt="w", backend="acp", acp.command="node-agent"] start -> a -> exit"#),
+        "[run.agent.acp]\nmodel = 'opus'\n",
+    )
+    .graph
+    .expect("lowers");
+    assert!(node(&graph, "a").step.config.get("model").is_none());
+
+    for bad in [
+        "[run.agent.acp]\ncommand = 'a'\nmodel = 3\n",
+        "[run.agent.acp]\ncommand = 'a'\nreasoning_effort = ''\n",
+        "[run.agent.acp]\ncommand = 'a'\nprovider = 'anthropic'\n",
+    ] {
+        assert!(with_settings(&source, bad).graph.is_none(), "{bad}");
+    }
+}
+
+/// `[run.agent.acp] id = "..."` names an agent of the catalog the host binds
+/// (`fabro.acp_agent_catalog_toml`): the entry supplies the agent and its
+/// defaults, the keys beside `id` override the entry's, and Fabro's own keys
+/// are still accepted and stripped. `id` beside `command` or `config`, an id
+/// the catalog lacks and a reference with no catalog are errors.
+#[test]
+fn run_agent_acp_names_a_catalog_agent_by_id() {
+    const CATALOG: &str = r#"
+[agents.claude]
+command = "claude-agent-acp"
+model = "opus"
+reasoning_effort = "high"
+
+[agents.agy]
+config = { command = "agy", args = ["acp"], env = { K = "v" } }
+"#;
+    let source = dot(r#"a [prompt="w"] p [shape=tab, prompt="j"] start -> a -> p -> exit"#);
+    let lower = |settings: &str, catalog: Option<&str>| {
+        let mut inputs = CompileInputs::new().with_var(
+            SETTINGS_HOOKS_VAR,
+            format!("[run.agent]\nbackend = 'acp'\n\n{settings}"),
+        );
+        if let Some(catalog) = catalog {
+            inputs = inputs.with_var(ACP_AGENT_CATALOG_VAR, catalog.to_owned());
+        }
+        load("wf/workflow.fabro", &source, &files(&[]), &inputs)
+    };
+    let graph = lower("[run.agent.acp]\nid = 'claude'\n", Some(CATALOG))
+        .graph
+        .expect("lowers");
+    for name in ["a", "p"] {
+        let config = &node(&graph, name).step.config;
+        assert_eq!(config["acp"], json!({ "command": "claude-agent-acp" }));
+        assert_eq!(config["model"], "opus", "{name}");
+        assert_eq!(config["reasoning_effort"], "high", "{name}");
+        assert!(config.get("model_explicit").is_none());
+    }
+    // The settings' own keys override the entry's, each on its own, and
+    // Fabro's keys ride beside `id`.
+    let graph = lower(
+        "[run.agent.acp]\nid = 'claude'\nmodel = 'sonnet'\nread_only_mode = 'plan'\nfabro_mcp = \
+         'off'\n",
+        Some(CATALOG),
+    )
+    .graph
+    .expect("lowers");
+    let config = &node(&graph, "a").step.config;
+    assert_eq!(config["acp"], json!({ "command": "claude-agent-acp" }));
+    assert_eq!(config["model"], "sonnet");
+    assert_eq!(config["reasoning_effort"], "high");
+    // An entry may name its agent by `config` and carry no defaults.
+    let graph = lower("[run.agent.acp]\nid = 'agy'\n", Some(CATALOG))
+        .graph
+        .expect("lowers");
+    let config = &node(&graph, "a").step.config;
+    assert_eq!(
+        config["acp"],
+        json!({ "config": { "command": "agy", "args": ["acp"], "env": { "K": "v" } } })
+    );
+    assert!(config.get("model").is_none());
+
+    // The `Fabro` frontend binds the catalog the host handed it.
+    let fabro = Fabro::new()
+        .with_settings_toml(Some(
+            "[run.agent]\nbackend = 'acp'\n\n[run.agent.acp]\nid = 'claude'\n".to_owned(),
+        ))
+        .with_acp_agent_catalog_toml(Some(CATALOG.to_owned()));
+    let graph = fabro
+        .load(
+            "wf/workflow.fabro",
+            &source,
+            &files(&[]),
+            &CompileInputs::new(),
+        )
+        .graph
+        .expect("lowers");
+    assert_eq!(node(&graph, "a").step.config["model"], "opus");
+
+    let refused = |settings: &str, catalog: Option<&str>, code: &str| {
+        let lowered = lower(settings, catalog);
+        assert!(lowered.graph.is_none(), "{settings}");
+        let error = lowered
+            .diagnostics
+            .iter()
+            .find(|d| d.code == code)
+            .unwrap_or_else(|| panic!("{settings}: {:?}", lowered.diagnostics));
+        assert!(error.is_error());
+        error.message.clone()
+    };
+    assert_eq!(
+        refused(
+            "[run.agent.acp]\nid = 'gemini'\n",
+            Some(CATALOG),
+            "fabro.acp_agents.reference"
+        ),
+        "`[run.agent.acp]` in `settings.toml` references the ACP agent catalog entry `gemini`, \
+         which the host's catalog does not have (it has `agy`, `claude`)"
+    );
+    assert!(
+        refused(
+            "[run.agent.acp]\nid = 'claude'\n",
+            None,
+            "unsupported.workflow_toml.run.agent.acp.reference"
+        )
+        .contains("the standalone runner has no agent catalog")
+    );
+    for both in [
+        "[run.agent.acp]\nid = 'claude'\ncommand = 'agent'\n",
+        "[run.agent.acp]\nid = 'claude'\nconfig = { command = 'agent' }\n",
+    ] {
+        assert!(
+            refused(
+                both,
+                Some(CATALOG),
+                "unsupported.workflow_toml.run.agent.acp"
+            )
+            .contains("sets both `id` and"),
+            "{both}"
+        );
+    }
+    refused(
+        "[run.agent.acp]\nid = 'claude'\n",
+        Some("agents = 3"),
+        "fabro.acp_agents.catalog",
+    );
+}
+
+/// A hook's `acp` table takes the same keys: its agent by `command`,
+/// `config` or a catalog `id`, with the agent's default `model` and
+/// `reasoning_effort` beside it, which ride on the hook's `acp` value for
+/// the hook's session to select. A hook that names no agent takes
+/// `[run.agent.acp]` with its defaults.
+#[test]
+fn hook_acp_tables_take_a_catalog_id_and_the_agents_defaults() {
+    const CATALOG: &str = "[agents.claude]\ncommand = \"claude-agent-acp\"\nmodel = \"opus\"\nreasoning_effort = \"high\"\n";
+    let source = dot(r#"a [shape=parallelogram, script="true"] start -> a -> exit"#);
+    let settings = "
+[run.agent]
+backend = 'acp'
+
+[run.agent.acp]
+id = 'claude'
+reasoning_effort = 'medium'
+
+[[run.hooks]]
+name = 'default'
+event = 'stage_start'
+prompt = 'ok?'
+
+[[run.hooks]]
+name = 'by-id'
+event = 'stage_start'
+agent = 'enabled'
+prompt = 'check'
+acp = { id = 'claude', model = 'sonnet' }
+
+[[run.hooks]]
+name = 'inline'
+event = 'stage_start'
+prompt = 'ok?'
+acp = { command = 'own-agent', model = 'own-model', reasoning_effort = 'low' }
+
+[[run.hooks]]
+name = 'bare'
+event = 'stage_start'
+prompt = 'ok?'
+acp = { config = { command = 'bare-agent' } }
+";
+    let lower = |settings: &str, catalog: Option<&str>| {
+        let mut inputs = CompileInputs::new().with_var(SETTINGS_HOOKS_VAR, settings.to_owned());
+        if let Some(catalog) = catalog {
+            inputs = inputs.with_var(ACP_AGENT_CATALOG_VAR, catalog.to_owned());
+        }
+        load("wf/workflow.fabro", &source, &files(&[]), &inputs)
+    };
+    let graph = lower(settings, Some(CATALOG)).graph.expect("lowers");
+    let hooks = graph.params[hooks::PARAM]
+        .as_array()
+        .expect("hooks")
+        .clone();
+    let acp = |name: &str| {
+        hooks
+            .iter()
+            .find(|h| h["name"] == name)
+            .unwrap_or_else(|| panic!("hook `{name}`"))["acp"]
+            .clone()
+    };
+    assert_eq!(
+        acp("default"),
+        json!({ "command": "claude-agent-acp", "model": "opus", "reasoning_effort": "medium" })
+    );
+    assert_eq!(
+        acp("by-id"),
+        json!({ "command": "claude-agent-acp", "model": "sonnet", "reasoning_effort": "high" })
+    );
+    assert_eq!(
+        acp("inline"),
+        json!({ "command": "own-agent", "model": "own-model", "reasoning_effort": "low" })
+    );
+    assert_eq!(
+        acp("bare"),
+        json!({ "config": { "command": "bare-agent" } })
+    );
+
+    // A hook's reference fails as the run's does: an unknown id, and no
+    // catalog at all.
+    let hook = |acp: &str| {
+        format!(
+            "[run.agent]\nbackend = 'acp'\n\n[[run.hooks]]\nname = 'h'\nevent = \
+             'stage_start'\nprompt = 'ok?'\nacp = {acp}\n"
+        )
+    };
+    for (acp, catalog, code) in [
+        (
+            "{ id = 'gemini' }",
+            Some(CATALOG),
+            "fabro.acp_agents.reference",
+        ),
+        (
+            "{ id = 'claude' }",
+            None,
+            "unsupported.workflow_toml.run.agent.acp.reference",
+        ),
+        (
+            "{ id = 'claude', command = 'x' }",
+            Some(CATALOG),
+            "fabro.hooks.acp",
+        ),
+        ("{ model = 'opus' }", Some(CATALOG), "fabro.hooks.acp"),
+    ] {
+        let lowered = lower(&hook(acp), catalog);
+        assert!(lowered.graph.is_none(), "{acp}");
+        assert!(
+            lowered
+                .diagnostics
+                .iter()
+                .any(|d| d.code == code && d.is_error()),
+            "{acp}: {:?}",
+            lowered.diagnostics
+        );
+    }
 }
 
 /// A default with no agent anywhere is the missing-command error; a value

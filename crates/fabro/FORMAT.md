@@ -29,10 +29,12 @@ read once at load and resolved into a value the lowering applies; a file that
 names a setting and cannot be read is an error, never a silent skip. A host
 that embeds Petri binds the lowest layer's text itself
 (`Fabro::with_settings_toml`) and may bind its MCP catalog beside it
-(`Fabro::with_mcp_catalog_toml`, the `fabro.mcp_catalog_toml` variable): a
+(`Fabro::with_mcp_catalog_toml`, the `fabro.mcp_catalog_toml` variable) and
+its ACP agent catalog (`Fabro::with_acp_agent_catalog_toml`, the
+`fabro.acp_agent_catalog_toml` variable): a
 Fabro server hands its environment catalog to Petri as `[environments.<id>]`
-tables of the settings layer, and its MCP catalog through the second
-variable, so a bundle can name either without declaring it.
+tables of the settings layer, and its MCP and ACP agent catalogs through
+those variables, so a bundle can name any of them without declaring it.
 
 ## Sections
 
@@ -97,36 +99,76 @@ levels and enforcement details.
 ## Default agent backend (Petri extension)
 
 `[run.agent] backend = "acp"` with `[run.agent.acp]` (`command = "agent
---acp"`, or a `config` table: `command`, `args`, `env`) runs every LLM use of
+--acp"`, a `config` table: `command`, `args`, `env`, or `id = "<slug>"`, an
+agent of the host's catalog; exactly one of the three) runs every LLM use of
 the run on that ACP agent: agent nodes, prompt nodes, prompted fan-ins, and
 prompt and agent hooks that name no `backend` of their own. `backend = "api"`
 (or no key) keeps the API. Each key layers on its own like `[run.model]`: the
 bundle's `workflow.toml`, then `.fabro/project.toml`, then the host's
 `settings.toml`, and each layer that sets one emits `fabro.petri_extension`.
-The agent (`command` or `config`) is one key: the highest layer that names one
-wins whole, and a layer whose `[run.agent.acp]` sets only Fabro's own keys
-(below) names no agent and leaves it to the layers beneath. A value that is not
-`api` or `acp` is `unsupported.workflow_toml.run.agent.backend`; an `acp` table
-with any other key, or an agent that is not one, is
+The agent (`command`, `config` or `id`) is one key: the highest layer that
+names one wins whole, and a layer whose `[run.agent.acp]` names none (only the
+agent's defaults or Fabro's own keys, below) leaves it to the layers beneath.
+A value that is not `api` or `acp` is
+`unsupported.workflow_toml.run.agent.backend`; an `acp` table with any other
+key, `id` beside `command` or `config`, or an agent that is not one, is
 `unsupported.workflow_toml.run.agent.acp`.
+
+`[run.agent.acp]` also takes the agent's defaults, two optional strings:
+`model` and `reasoning_effort`. A stage on this agent that names neither
+itself asks the agent for them ("Model and reasoning effort on ACP" in the
+Attractor format): below the node's own attribute, a stylesheet rule and, for
+the model, the graph's `default_model`. They travel with the agent: a node or
+a graph that names its own `acp.command`/`acp.config` does not take them, and
+with no agent in any layer they are dropped. They come from the layer that
+names the agent and the layers above it, the highest first, so a workflow can
+set `[run.agent.acp] model = "..."` for the agent the host's settings name;
+a layer below the one that names the agent is not read. `[run.model]` (name,
+provider, controls, fallbacks) and the launch's `--model`/`--provider` are the
+API's and reach no ACP stage.
+
+`id = "<slug>"` names an agent of the ACP agent catalog the host binds
+(`Fabro::with_acp_agent_catalog_toml`, the `fabro.acp_agent_catalog_toml`
+variable), a TOML document of `[agents.<slug>]` tables:
+
+```toml
+[agents.claude]
+command = "claude-agent-acp"   # or: config = { command = "agy", args = ["acp"], env = { K = "v" } }
+model = "opus"                 # optional default
+reasoning_effort = "high"      # optional default
+```
+
+The entry supplies the agent and its defaults, and a `model` or
+`reasoning_effort` written beside `id` overrides the entry's. An entry's other
+keys are the host's and are ignored. An id the catalog does not have is
+`fabro.acp_agents.reference` (the message lists the ids it has); a catalog
+that is not TOML, an `agents` that is not a table of tables, or a referenced
+entry that names no inline agent is `fabro.acp_agents.catalog`; a reference
+with no catalog bound is `unsupported.workflow_toml.run.agent.acp.reference`
+(the standalone runner binds none). Every layer's reference is resolved, even
+one a higher layer overrides.
 
 Precedence, lowest first: the settings layers, the graph's `backend`, a
 stylesheet rule, the node's `backend`. The agent a node on ACP runs is its own
 `acp.command`/`acp.config`, else the graph's, else `[run.agent.acp]`, whatever
 named ACP; with none, `attractor.acp_requires_command`. A node on ACP only by
-this default was written for any backend: its own `model`, `provider`,
-`reasoning_effort`, `speed` and `max_tokens` warn
-`attractor.acp_default_ignores_attributes` and are dropped from its config,
-where a node, stylesheet or graph that names ACP itself is still refused
-(`attractor.acp_api_only_attributes`). Restricted permissions on an agent node
+this default was written for any backend: its own `provider`, `speed` and
+`max_tokens` warn `attractor.acp_default_ignores_attributes` and are dropped
+from its config, where a node or graph that names ACP itself is still refused
+for them (`attractor.acp_api_only_attributes`); its own `model` and
+`reasoning_effort` are the agent's to run, as on any ACP node. Restricted permissions on an agent node
 stay an error (`attractor.permissions_backend`), and under the default its hint
 says the node can set `backend="api"`. Hooks take the default's backend and,
-on ACP, its agent when they name none; a hook that sets `acp` but runs on the
+on ACP, its agent with its defaults when they name none; a hook's own `acp`
+table takes the same keys (`command`, `config` or `id`, with `model` and
+`reasoning_effort`; it must name an agent, else `fabro.hooks.acp`), and its
+`id` resolves against the same catalog. A hook that sets `acp` but runs on the
 API is `fabro.hooks.backend`. See "Hooks" in the Attractor format for a hook on
 ACP.
 
-`[run.agent.acp]` also takes two keys that are Fabro's alone, accepted and
-dropped before lowering so the steps start the agent without them:
+`[run.agent.acp]` also takes two keys that are Fabro's alone, accepted
+(beside `id` too) and dropped before lowering so the steps start the agent
+without them:
 `read_only_mode` (a string: the session mode Fabro's Ask Fabro selects on the
 agent) and `fabro_mcp` (`auto`, `http`, `stdio` or `off`: how Fabro offers its
 run tools to the agent over MCP, through the `HostMcpServers` capability).
