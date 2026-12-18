@@ -451,12 +451,17 @@ the coordinator registers `attractor_steps::workflow::ChildInvoker`.
   `duration_ms`) after the last. Metrics: `prompt.calls`, `prompt.usage`.
   `usage` is the calls' sum as a lithos-llm `Usage` ("Usage" below).
   Both events also carry `backend` (`api` or `acp`) and `agent` (the ACP
-  command's program, else null); `model` is null on ACP.
+  command's program, else null). On ACP `model` is null on the first event
+  (the session is not open yet); the completed event carries the model the
+  agent reports in effect, and `reasoning_effort` the same way, each null
+  when the agent reports none.
   On `backend="acp"` (the node's, a stylesheet's, the graph's or the run
   settings' default, as for an agent node) the prompt runs as one ACP agent session in the node's scope
   instead, and needs no model client: the agent is started from `acp.command`
   / `acp.config` (node, graph, run settings, then `PETRI_ACP_COMMAND`) with the workflow's
-  secrets, as an agent node's is ("ACP products" below); the assembled prompt
+  secrets, as an agent node's is ("ACP products" below); the node's `model`
+  and `reasoning_effort` are selected on the session first ("Model and
+  reasoning effort on ACP" below); the assembled prompt
   is its first `session/prompt`, and each repair turn a further prompt in the
   same session. There is no fallback plan, no requested response format (the
   contract rides the prompt and the validation enforces it), and no project
@@ -467,7 +472,8 @@ the coordinator registers `attractor_steps::workflow::ChildInvoker`.
   those it never asks about. The node's `timeout` bounds each turn as for an
   ACP agent, and an ACP turn failure is `retry_requested` as there. The
   result mapping, the events and the fan-in's `parallel.results` publication
-  are the API path's; the output adds `backend` and `agent`. Metrics:
+  are the API path's; the output adds `backend` and `agent`, and `model` and
+  `reasoning_effort` when the agent reports them. Metrics:
   `prompt.calls` (the turns), `prompt.usage` (the session's usage), and the
   session's `acp.turns`, `acp.usage`, `acp.context`.
 - **`attractor/agent`** assembles the prompt from the goal, the preamble of
@@ -483,7 +489,7 @@ the coordinator registers `attractor_steps::workflow::ChildInvoker`.
   Each attempt starts a fresh agent session unless the node continues a
   retained thread at `full` fidelity (native backend only). Repair turns keep that
   session's history. `speed` and `max_tokens` configure the native model
-  request; on ACP they are observer metadata like the other model settings.
+  request; an ACP node does not take them.
   `backend="api"` is the default, as Fabro's `select_run_backend` picks the
   native agent for a node that names no backend (the pinned bundles name
   none). It runs the Pebble Rust library in Petri. `model` (the node's own, else
@@ -492,9 +498,12 @@ the coordinator registers `attractor_steps::workflow::ChildInvoker`.
   catalog default) is required.
   `backend="acp"` starts
   the Agent Client Protocol command from `acp.command` / `acp.config` (node,
-  graph, the run settings' agent, then `PETRI_ACP_COMMAND`). The ACP command owns model selection;
-  model settings are observer metadata. What a real product needs, and what
-  the client gives it, is under "ACP products" below. `provider` (or `default_provider`) qualifies the
+  graph, the run settings' agent, then `PETRI_ACP_COMMAND`). The node's
+  `model` and `reasoning_effort` are selected on the agent's session before
+  its first turn ("Model and reasoning effort on ACP" below); `provider`,
+  `speed` and `max_tokens` are the API's and an ACP node does not take them.
+  What a real product needs, and what the client gives it, is under "ACP
+  products" below. On the API `provider` (or `default_provider`) qualifies the
   model selector, and `reasoning_effort` configures the actual model request.
   The node's backend overrides the graph's backend, which overrides the run
   settings' default (`RunSettings::agent`; Fabro's `[run.agent] backend`, see
@@ -700,7 +709,10 @@ events on the record; `max_tool_rounds = 0` proceeds without a model call, as
 Fabro's empty loop does. A prompt or agent hook may also set `backend`
 (`"api"` by default, or `"acp"`) and an `acp` table (`command = "..."` or
 `config = { command, args, env }`, as a node's `acp.command`/`acp.config`;
-without one, `PETRI_ACP_COMMAND`), a Petri extension that warns
+without one, `PETRI_ACP_COMMAND`; optionally the agent's default `model` and
+`reasoning_effort` beside it, which the hook's session selects before its
+turn as a default: one the agent cannot take is a warning, never a failed
+hook), a Petri extension that warns
 `fabro.petri_extension` at load. On `"acp"` the hook's evaluation is one ACP agent
 session in the firing's scope with the hook's instructions and context as
 its prompt, needing no model client: a prompt hook's session runs no tools
@@ -867,8 +879,78 @@ tool_call_id?, method, update }` for a `session/update` of any variant
 `{ session_id, seq, method, params }` for any other notification, and
 `{ session_id, seq, tool_call_id?, method, params, outcome, blocked }` for a
 `session/request_permission` with the answer Petri gave and the blocking
-hook's reason when one blocked. `seq` counts the envelopes of one agent
+hook's reason when one blocked, and `{ session_id, seq, method, params,
+current }` for a `session/set_config_option` or `session/set_model` Petri
+sent (`current` is the value the agent then reported; `error`, the agent's
+message, takes its place when the agent refused). `seq` counts the envelopes of one agent
 process; `tool_call_id` is the update's `toolCallId` when it names one.
+
+#### Model and reasoning effort on ACP
+
+An ACP stage (an agent node, a prompt node, a prompted fan-in) takes `model`
+and `reasoning_effort`, whatever put it on ACP: the node, a stylesheet rule,
+the graph, or the run settings' default. Precedence, highest first:
+
+| | `model` | `reasoning_effort` |
+|---|---|---|
+| the node's own attribute (explicit) | yes | yes |
+| a stylesheet rule | yes | yes |
+| the graph's `default_model` | yes | |
+| the settings agent's default (`RunSettings::agent`: `model`, `reasoning_effort`), when the stage runs on that agent | yes | yes |
+
+The settings agent's defaults travel with that agent: a node or a graph that
+names its own `acp.command`/`acp.config` does not take them. The API's model
+settings never reach an ACP stage: `RunSettings::model` (Fabro's `[run.model]`:
+name, provider, controls, fallbacks), the launch's model
+(`RunSettings::model_override`), the graph's `default_provider`, and a
+`provider` or `speed` a stylesheet wrote. The step config carries `model`,
+`reasoning_effort`, and `model_explicit` / `reasoning_effort_explicit`
+(default false), true only for the node's own attribute.
+
+After `session/new` and before the first `session/prompt` the client selects
+what the stage asks for, from what the agent offers:
+
+- ACP 1's session config options: `session/new` returns `configOptions`,
+  `select` options whose `options` are a flat list of `{ value, name }` or
+  groups of them. The model option is the one in category `model`, else the
+  one with id `model`; the effort option the one in category `thought_level`,
+  else the one with id `effort`, `thought_level` or `reasoning_effort`.
+  Other options and unknown categories are left alone. A value is set with
+  `session/set_config_option`; the answer's list replaces the session's, so
+  the effort is chosen from what the agent offers once the model is set. A
+  `config_option_update` notification replaces the list too.
+- the legacy model list of an agent without config options (Gemini CLI):
+  `session/new` returns `models` (`availableModels`, `currentModelId`) and
+  the model is set with `session/set_model`. Such an agent has no effort.
+
+A requested value matches an offered `value` exactly, else ignoring case,
+else an offered `name` ignoring case, so `model="opus"` and
+`reasoning_effort="extra"` name what the agent's own menu shows. A value the
+session is already on is not set again.
+
+A value the agent cannot take (it offers no such option, does not offer the
+value, refuses the request, or answers and stays on another value) depends on
+who asked:
+
+- the node's own attribute fails the stage before its first turn, class
+  `acp_model_unavailable`, with the node, the value and what the agent
+  offers: ``node `a` sets `model="gpt-9"`, but the ACP agent does not offer
+  model `gpt-9`; it offers: `default`, `sonnet`, `opus` ``. The failure asks
+  for no retry.
+- any other source (a stylesheet rule, `default_model`, the agent's default)
+  is a warning: one stderr line (`acp: ...; continuing on model
+  `<current>``), the `attractor.acp.model.warning` event, and the stage runs
+  on what the agent has.
+
+| `kind` | Fields | When |
+|---|---|---|
+| `attractor.acp.model` | `node`, `firing`, `attempt`, `backend` (`acp`), `model`, `reasoning_effort` (what the agent reports in effect, each null when it reports none), `requested` (`{ model, reasoning_effort }`, what the stage asked for, each null when it asked for nothing) | once per agent-node and prompt session, after selection and before the first prompt |
+| `attractor.acp.model.warning` | `node`, `firing`, `attempt`, `backend`, `setting` (`model` or `reasoning_effort`), `requested`, `offered` (`[{ value, name }]`, empty when the agent offers no such option), `current` (the value the session continues on, or null), `message` | once per value that was not the node's own and could not be applied |
+
+The stage's output carries `model` and `reasoning_effort` as the agent
+reports them when the stage ends (absent when it reports none), and a prompt's
+`attractor.prompt.completed` event carries both. An ACP stage runs no fallback
+plan: the agent runs the one model its session is on.
 
 Usage comes from the session usage extension (`unstable_session_usage`),
 which Gemini CLI reports and the Claude Code adapter (0.16.2) does not: the
@@ -1578,7 +1660,7 @@ call to the prompt that compacted, so these two are a breakdown of
 | an `acp.command` that is empty or has unbalanced quotes | `attractor.bad_acp_command` |
 | an `acp.config` that is not a JSON object with a non-empty `command` | `attractor.bad_acp_config` |
 | `acp.command` or `acp.config` on an agent or prompt node that runs on the API | `attractor.backend_options` |
-| an agent or prompt node on `backend="acp"` that sets `model`, `provider`, `reasoning_effort`, `max_tokens` or `speed` itself (a stylesheet's value does not count) | `attractor.acp_api_only_attributes` |
+| an agent or prompt node on `backend="acp"` that sets `provider`, `max_tokens` or `speed` itself (a stylesheet's value does not count; `model` and `reasoning_effort` are the node's to set) | `attractor.acp_api_only_attributes` |
 | the same, when only the run settings' default backend (`RunSettings::agent`) puts the node on ACP: the attributes are dropped | `attractor.acp_default_ignores_attributes` (warning) |
 | with a model client at `Runtime::check`: a model, provider, or chain entry the catalog cannot resolve (see "Model resolution at admission") | `attractor.model.unknown` |
 | with a model client at `Runtime::check`: a `[run.model.fallbacks]` table that is malformed or keyed by a provider | `attractor.model.fallbacks` |

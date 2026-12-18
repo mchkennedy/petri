@@ -10,12 +10,14 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use frontend::print::print_expr;
-use frontend::{CompileInputs, Diagnostic, NoFiles};
+use frontend::{CompileInputs, Diagnostic, Diagnostics, NoFiles};
 use frontend_attractor::kinds::{
     AGENT_KIND, BRANCH_KIND, COMMAND_KIND, FAN_IN_KIND, FORK_KIND, HUMAN_KIND, PROMPT_KIND,
     STAGE_KIND, WAIT_KIND, WORKFLOW_KIND,
 };
-use frontend_attractor::{MAX_FIRINGS, load};
+use frontend_attractor::{
+    AgentDefault, MAX_FIRINGS, ModelDefaults, ModelOverride, RunSettings, load, lower as lower_with,
+};
 use ir::placeholder::{BRANCH_ROLE_META, contains_placeholder};
 use ir::{Completion, EdgeTransition, Exhaustion, Guard, JoinPolicy, PickPolicy, TimeoutPolicy};
 use serde_json::json;
@@ -2494,13 +2496,38 @@ fn prompt_nodes_and_prompted_fan_ins_lower_onto_acp() {
     );
     let d = diagnostic_with(
         &dot(r#"
-        p [shape=tab, prompt="x", backend="acp", acp.command="agent", model="m"]
+        p [shape=tab, prompt="x", backend="acp", acp.command="agent", max_tokens=100]
         start -> p -> exit
     "#),
         "attractor.acp_api_only_attributes",
     )
     .expect("refused");
     assert!(d.is_error());
+    // A prompt and a prompted fan-in take `model` and `reasoning_effort` on
+    // ACP, as an agent node does.
+    let g = lower_ok(&dot(r#"
+        graph [backend="acp", acp.command="agent --acp"]
+        p [shape=tab, prompt="x", model="opus", reasoning_effort="high"]
+        fork [shape=component]
+        a [shape=parallelogram, script="true"]
+        b [shape=parallelogram, script="true"]
+        merge [shape=tripleoctagon, prompt="combine", model="sonnet"]
+        start -> p -> fork
+        fork -> a
+        fork -> b
+        a -> merge
+        b -> merge
+        merge -> exit
+    "#));
+    let p = &node(&g, "p").step.config;
+    assert_eq!(p["model"], json!("opus"));
+    assert_eq!(p["model_explicit"], json!(true));
+    assert_eq!(p["reasoning_effort"], json!("high"));
+    assert_eq!(p["reasoning_effort_explicit"], json!(true));
+    let merge = &node(&g, "merge").step.config;
+    assert_eq!(merge["model"], json!("sonnet"));
+    assert_eq!(merge["model_explicit"], json!(true));
+    assert!(merge.get("reasoning_effort").is_none());
     let d = diagnostic_with(
         &dot(r#"
         p [shape=tab, prompt="x", acp.command="agent"]
@@ -2530,7 +2557,8 @@ fn prompt_nodes_and_prompted_fan_ins_lower_onto_acp() {
     );
 }
 
-/// Fabro's `backend_valid`, the ACP clauses.
+/// Fabro's `backend_valid`, the ACP clauses, less `model` and
+/// `reasoning_effort`: an ACP stage selects those on its agent's session.
 #[test]
 fn acp_agents_name_an_agent_and_take_no_api_only_attributes() {
     let d = diagnostic_with(
@@ -2545,26 +2573,187 @@ fn acp_agents_name_an_agent_and_take_no_api_only_attributes() {
     assert!(d.hint.as_deref().is_some_and(|h| h.contains("acp.command")));
     let d = diagnostic_with(
         &dot(r#"
-        a [prompt="x", backend="acp", acp.command="agent", model="m", speed="fast"]
+        a [prompt="x", backend="acp", acp.command="agent", model="m", reasoning_effort="high",
+           provider="p", speed="fast", max_tokens=10]
         start -> a -> exit
     "#),
         "attractor.acp_api_only_attributes",
     )
     .expect("refused");
     assert!(d.is_error());
-    assert!(d.message.contains("`model`, `speed`"), "{d:?}");
+    assert_eq!(
+        d.message,
+        "node `a` runs on `backend=\"acp\"`, which does not read `provider`, `max_tokens`, \
+         `speed`; an ACP stage takes `model` and `reasoning_effort` only"
+    );
     assert!(d.hint.is_some());
-    // The graph may name the agent, and a stylesheet's model is not the
-    // node's own attribute.
+    // `model` and `reasoning_effort` alone are the node's to set.
     let quiet = codes(&dot(r#"
-        graph [backend="acp", acp.command="agent", model_stylesheet="* { model: m }"]
-        a [prompt="x"]
+        a [prompt="x", backend="acp", acp.command="agent", model="m", reasoning_effort="high"]
         start -> a -> exit
     "#));
     assert!(
         !quiet.iter().any(|c| c.starts_with("attractor.acp_")),
         "{quiet:?}"
     );
+    // The graph may name the agent, and a stylesheet's property is not the
+    // node's own attribute: its `provider` and `speed` are dropped quietly.
+    let text = dot(r#"
+        graph [backend="acp", acp.command="agent",
+               model_stylesheet="* { model: m; provider: p; speed: fast }"]
+        a [prompt="x"]
+        start -> a -> exit
+    "#);
+    let quiet = codes(&text);
+    assert!(
+        !quiet.iter().any(|c| c.starts_with("attractor.acp_")),
+        "{quiet:?}"
+    );
+    let g = lower_ok(&text);
+    let a = &node(&g, "a").step.config;
+    assert_eq!(a["model"], json!("m"));
+    for key in [
+        "provider",
+        "speed",
+        "max_tokens",
+        "fallbacks",
+        "model_explicit",
+    ] {
+        assert!(a.get(key).is_none(), "{key}: {a}");
+    }
+}
+
+/// An ACP stage's model: the node's own attribute (explicit), a stylesheet
+/// rule, the graph's `default_model`, then the settings agent's default
+/// when the stage runs on that agent. Its effort: the node's own, a
+/// stylesheet rule, then the settings agent's default. `[run.model]` and the
+/// launch's model are the API's and reach no ACP stage; a node or graph
+/// that names its own agent takes no settings default.
+#[test]
+fn an_acp_stage_resolves_its_model_and_effort_by_precedence() {
+    let settings = || RunSettings {
+        model: ModelDefaults {
+            provider:         Some("anthropic".into()),
+            name:             Some("run-model".into()),
+            reasoning_effort: Some("low".into()),
+            speed:            Some("fast".into()),
+            fallbacks:        [("run-model".to_owned(), vec!["openai/gpt".to_owned()])].into(),
+        },
+        model_override: ModelOverride {
+            provider: Some("openai".into()),
+            name:     Some("launch-model".into()),
+        },
+        agent: AgentDefault {
+            backend:          Some("acp".into()),
+            acp:              Some(json!({ "command": "settings-agent" })),
+            model:            Some("agent-model".into()),
+            reasoning_effort: Some("agent-effort".into()),
+        },
+        ..RunSettings::default()
+    };
+    let lower = |text: &str| {
+        let lowered = lower_with(
+            "w.fabro",
+            text,
+            &NoFiles,
+            &CompileInputs::new(),
+            settings(),
+            Diagnostics::new(),
+        );
+        let errors: Vec<String> = lowered
+            .diagnostics
+            .iter()
+            .filter(|d| d.is_error())
+            .map(ToString::to_string)
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        lowered.graph.expect("lowers")
+    };
+    // What one stage asks for: (model, explicit, effort, explicit).
+    let asked = |g: &ir::Graph, name: &str| {
+        let config = &node(g, name).step.config;
+        for key in ["provider", "speed", "max_tokens", "fallbacks"] {
+            assert!(config.get(key).is_none(), "{name} {key}: {config}");
+        }
+        let text = |key: &str| config.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let flag = |key: &str| config.get(key).and_then(serde_json::Value::as_bool) == Some(true);
+        (
+            text("model"),
+            flag("model_explicit"),
+            text("reasoning_effort"),
+            flag("reasoning_effort_explicit"),
+        )
+    };
+    let some = |text: &str| Some(text.to_owned());
+
+    // Nothing but the settings: the agent's defaults, never `[run.model]` or
+    // the launch's model.
+    let g = lower(&dot(r#"
+        a [prompt="x"]
+        p [shape=tab, prompt="y"]
+        start -> a -> p -> exit
+    "#));
+    for name in ["a", "p"] {
+        assert_eq!(
+            asked(&g, name),
+            (some("agent-model"), false, some("agent-effort"), false),
+            "{name}"
+        );
+        assert_eq!(
+            node(&g, name).step.config["acp"],
+            json!({ "command": "settings-agent" })
+        );
+    }
+
+    // The graph's default model beats the agent's; a stylesheet rule beats
+    // the graph; the node's own attribute beats the stylesheet and is the
+    // only explicit one.
+    let g = lower(&dot(r#"
+        graph [default_model="graph-model",
+               model_stylesheet=".styled { model: sheet-model; reasoning_effort: sheet-effort }"]
+        plain [prompt="x"]
+        styled [prompt="x", class="styled"]
+        own [prompt="x", class="styled", model="node-model", reasoning_effort="node-effort"]
+        start -> plain -> styled -> own -> exit
+    "#));
+    assert_eq!(
+        asked(&g, "plain"),
+        (some("graph-model"), false, some("agent-effort"), false)
+    );
+    assert_eq!(
+        asked(&g, "styled"),
+        (some("sheet-model"), false, some("sheet-effort"), false)
+    );
+    assert_eq!(
+        asked(&g, "own"),
+        (some("node-model"), true, some("node-effort"), true)
+    );
+
+    // A node or a graph that names its own agent is not the settings agent:
+    // the agent's defaults stay behind, the graph's `default_model` still
+    // applies.
+    let g = lower(&dot(r#"
+        own [prompt="x", acp.command="other-agent"]
+        start -> own -> exit
+    "#));
+    assert_eq!(asked(&g, "own"), (None, false, None, false));
+    let g = lower(&dot(r#"
+        graph [acp.command="graph-agent", default_model="graph-model"]
+        a [prompt="x"]
+        start -> a -> exit
+    "#));
+    assert_eq!(asked(&g, "a"), (some("graph-model"), false, None, false));
+
+    // The same node on the API still takes `[run.model]` under the launch.
+    let g = lower(&dot(r#"
+        a [prompt="x", backend="api"]
+        start -> a -> exit
+    "#));
+    let api = &node(&g, "a").step.config;
+    assert_eq!(api["model"], json!("launch-model"));
+    assert_eq!(api["provider"], json!("openai"));
+    assert_eq!(api["reasoning_effort"], json!("low"));
+    assert!(api.get("model_explicit").is_none());
 }
 
 /// Fabro's `join_policy_removed`: the attribute is not in the dialect, and
