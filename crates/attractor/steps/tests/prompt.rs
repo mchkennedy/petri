@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use attractor_steps::acp::ENVELOPE_KIND as ACP_ENVELOPE;
+use attractor_steps::acp::{ENVELOPE_KIND as ACP_ENVELOPE, MODEL_EVENT as ACP_MODEL_EVENT};
 use attractor_steps::fallback::PLAN_EVENT;
 use attractor_steps::pebble::PebbleClient;
 use attractor_steps::prompt::{COMPLETED_EVENT, PROMPT_EVENT};
@@ -546,6 +546,11 @@ async fn a_prompt_node_on_acp_runs_one_agent_turn_and_writes_the_response() {
         "an ACP prompt runs no fallback plan"
     );
     assert_eq!(stage[1]["outcome"], json!("succeeded"));
+    // The agent reports no model or effort: both are null on the completed
+    // event and absent from the output.
+    assert!(stage[1]["reasoning_effort"].is_null(), "{}", stage[1]);
+    assert!(stage[1].get("reasoning_effort").is_some(), "{}", stage[1]);
+    assert!(output.get("reasoning_effort").is_none(), "{output}");
     assert_eq!(stage[1]["calls"], json!(1));
     assert_eq!(stage[1]["usage"]["tokens"]["input"], json!(10));
     let metrics = custom_metrics(&report, "p");
@@ -554,6 +559,114 @@ async fn a_prompt_node_on_acp_runs_one_agent_turn_and_writes_the_response() {
     assert_eq!(metrics["prompt.usage"]["tokens"]["output"], json!(5));
     assert_eq!(metrics["acp.turns"], json!(1));
     assert_eq!(metrics["acp.usage"], metrics["prompt.usage"]);
+}
+
+/// A prompt node's `model` and `reasoning_effort` are selected on its ACP
+/// session before the turn, and what the agent reports in effect is on the
+/// completed event and the output. A model the node named itself that the
+/// agent does not offer fails the prompt before any turn.
+#[tokio::test]
+async fn a_prompt_node_on_acp_selects_and_records_its_model_and_effort() {
+    const OPTIONS: &str = r#"[
+      {"id": "model", "name": "Model", "category": "model", "type": "select",
+       "currentValue": "default",
+       "options": [{"value": "default", "name": "Default"}, {"value": "opus", "name": "Opus"}]},
+      {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+       "currentValue": "low",
+       "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]}
+    ]"#;
+    let dir = RunDir::new("prompt-acp-model");
+    let sets = dir.path().join("sets.jsonl");
+    let (report, events) = run_acp(
+        &dir,
+        r#"
+        p [shape=tab, prompt="Summarize the interview.", model="Opus", reasoning_effort="high"]
+        start -> p -> exit
+    "#,
+        &[
+            ("ACP_MODE", "replies"),
+            ("ACP_REPLIES", r#"["A tidy summary."]"#),
+            ("ACP_CONFIG_OPTIONS", OPTIONS),
+            ("ACP_SET_RECORD", sets.to_str().expect("utf-8")),
+        ],
+    )
+    .await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    let requests: Vec<Value> = fs::read_to_string(&sets)
+        .expect("the agent recorded the set requests")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSON"))
+        .collect();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| (&r["params"]["configId"], &r["params"]["value"]))
+            .collect::<Vec<_>>(),
+        [
+            (&json!("model"), &json!("opus")),
+            (&json!("effort"), &json!("high"))
+        ]
+    );
+    let output = output_of(&report, "p");
+    assert_eq!(output["agent"], json!("python3"));
+    assert_eq!(output["model"], json!("opus"));
+    assert_eq!(output["reasoning_effort"], json!("high"));
+    let completed = events
+        .iter()
+        .find(|e| e["kind"] == COMPLETED_EVENT)
+        .expect("completed");
+    assert_eq!(completed["backend"], json!("acp"));
+    assert_eq!(completed["agent"], json!("python3"));
+    assert_eq!(completed["model"], json!("opus"));
+    assert_eq!(completed["reasoning_effort"], json!("high"));
+    let selected = events
+        .iter()
+        .find(|e| e["kind"] == ACP_MODEL_EVENT)
+        .expect("the model event");
+    assert_eq!(selected["node"], json!("p"));
+    assert_eq!(selected["model"], json!("opus"));
+    assert_eq!(
+        selected["requested"],
+        json!({ "model": "Opus", "reasoning_effort": "high" })
+    );
+
+    let dir = RunDir::new("prompt-acp-model-missing");
+    let record = dir.path().join("prompts.jsonl");
+    let (report, events) = run_acp(
+        &dir,
+        r#"
+        p [shape=tab, prompt="Summarize the interview.", model="gpt-9", on_failure="exit"]
+        start -> p -> exit
+    "#,
+        &[
+            ("ACP_MODE", "replies"),
+            ("ACP_CONFIG_OPTIONS", OPTIONS),
+            ("ACP_PROMPTS_RECORD", record.to_str().expect("utf-8")),
+        ],
+    )
+    .await;
+    assert_eq!(report.status, RunStatus::Failed);
+    let output = output_of(&report, "p");
+    assert_eq!(output["failure_class"], json!("acp_model_unavailable"));
+    assert_eq!(
+        output["failure_reason"],
+        json!(
+            "node `p` sets `model=\"gpt-9\"`, but the ACP agent does not offer model `gpt-9`; \
+             it offers: `default`, `opus`"
+        )
+    );
+    assert!(prompts_sent(&record).is_empty(), "no turn ran");
+    let completed = events
+        .iter()
+        .find(|e| e["kind"] == COMPLETED_EVENT)
+        .expect("completed");
+    assert_eq!(completed["outcome"], json!("failed"));
+    assert!(completed["model"].is_null(), "{completed}");
 }
 
 /// A routing contract on ACP: a reply that misses it gets a repair turn as

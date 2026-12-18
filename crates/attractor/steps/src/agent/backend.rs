@@ -17,7 +17,10 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::AgentConfig;
-use crate::acp::{AcpError, AcpHooks, AgentCommand, Client, Stage};
+use crate::acp::{
+    AcpError, AcpHooks, AgentCommand, Client, Effective, SelectError, Selection, Stage,
+    UNAVAILABLE_CLASS,
+};
 use crate::fallback::{ModelFailure, Plan};
 use crate::hooks::{ToolHookBinding, step_view};
 use crate::pebble::{NativeSession, Resume};
@@ -151,23 +154,60 @@ pub(crate) async fn spawn_acp(command: &AgentCommand, ctx: &StepCtx) -> Result<C
 }
 
 /// Open a tool-free ACP session (a prompt node's) in the stage's workspace,
-/// with no MCP servers; a session that does not open stops the agent.
-pub(crate) async fn open_acp(mut client: Client, ctx: &StepCtx) -> Result<Session, AgentError> {
+/// with no MCP servers, on the model and effort `selection` asks for; a
+/// session that does not open, or cannot take a value the node named
+/// itself, stops the agent.
+pub(crate) async fn open_acp(
+    mut client: Client,
+    ctx: &StepCtx,
+    selection: &Selection,
+) -> Result<Session, AgentError> {
     if let Err(error) = client.open_session(ctx.env.workspace_path()).await {
         client.terminate(ctx.env.grace()).await;
         return Err(error.into());
     }
-    Ok(Session::Acp(Box::new(client)))
+    select(client, ctx, selection).await
+}
+
+/// Put the open session on the stage's model and effort, before its first
+/// prompt. A value the node named itself that the agent cannot take fails
+/// the stage here, naming the node and what the agent offers; that is the
+/// workflow's to fix, so it asks for no retry.
+async fn select(
+    mut client: Client,
+    ctx: &StepCtx,
+    selection: &Selection,
+) -> Result<Session, AgentError> {
+    match client.select(selection).await {
+        Ok(_) => Ok(Session::Acp(Box::new(client))),
+        Err(error) => {
+            client.terminate(ctx.env.grace()).await;
+            Err(match error {
+                SelectError::Unavailable(unavailable) => AgentError::failed(
+                    UNAVAILABLE_CLASS,
+                    format!(
+                        "node `{}` sets `{}=\"{}\"`, but {unavailable}",
+                        ctx.node,
+                        unavailable.setting.name(),
+                        unavailable.requested
+                    ),
+                ),
+                SelectError::Acp(error) => error.into(),
+            })
+        }
+    }
 }
 
 /// Open an agent node's ACP session in the stage's workspace, offering the
 /// run's configured MCP servers and the host's (`crate::host_mcp`) once
 /// `initialize` says which transports the agent takes, and report what was
-/// offered and dropped. A session that does not open stops the agent.
+/// offered and dropped, then put the session on the model and effort
+/// `selection` asks for. A session that does not open stops the agent.
 async fn open_acp_agent(
     mut client: Client,
     mcps: &[McpServer],
     ctx: &StepCtx,
+    selection: &Selection,
 ) -> Result<Session, AgentError> {
     // What the session was to be offered, kept so a `session/new` that fails
     // (an agent that cannot start a stdio server, say) still reports it.
@@ -191,7 +231,7 @@ async fn open_acp_agent(
     match opened {
         Ok(Ok(report)) => {
             host_mcp::report(ctx, &report).await;
-            Ok(Session::Acp(Box::new(client)))
+            select(client, ctx, selection).await
         }
         Ok(Err(failure)) => {
             client.terminate(ctx.env.grace()).await;
@@ -232,12 +272,6 @@ impl Session {
                 let command = config
                     .command()
                     .map_err(|e| AgentError::failed("acp_unconfigured", e))?;
-                if config.model.is_some()
-                    || config.provider.is_some()
-                    || config.reasoning_effort.is_some()
-                {
-                    tracing::warn!(node = %config.node, "the ACP command owns model selection; model, provider and reasoning_effort are observer metadata");
-                }
                 let mut client = spawn_acp(&command, ctx).await?;
                 // The hook service is asked at the two boundaries ACP has (a
                 // permission request, a reported tool call finishing),
@@ -267,7 +301,7 @@ impl Session {
                     );
                     client.with_hooks(Arc::new(hooks)).await;
                 }
-                open_acp_agent(client, &config.mcps, ctx).await
+                open_acp_agent(client, &config.mcps, ctx, &config.selection()).await
             }
         }
     }
@@ -343,6 +377,15 @@ impl Session {
         match self {
             Self::Acp(_) => Vec::new(),
             Self::Pebble(session) => session.take_files_touched(),
+        }
+    }
+
+    /// The model and effort an ACP session runs on, as its agent reports
+    /// them; a native session's are its plan's.
+    pub(crate) fn acp_effective(&self) -> Option<Effective> {
+        match self {
+            Self::Acp(client) => Some(client.effective()),
+            Self::Pebble(_) => None,
         }
     }
 

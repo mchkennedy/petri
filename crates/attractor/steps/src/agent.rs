@@ -40,7 +40,7 @@ use serde_json::json;
 use smol_str::SmolStr;
 use steps::{Step, StepCtx};
 
-use crate::acp::{AgentCommand, EnvValue};
+use crate::acp::{AgentCommand, EnvValue, Selection};
 use crate::blobs::{self, OutputStore};
 use crate::compaction;
 use crate::contract::{Contract, Parsed, repair_message, validate};
@@ -99,103 +99,110 @@ pub(crate) fn default_command() -> Option<String> {
 pub struct AgentConfig {
     /// Tool permissions for this stage, capped by the embedding host.
     #[serde(default)]
-    pub permissions:          crate::AgentPermissions,
+    pub permissions: crate::AgentPermissions,
     #[serde(default)]
-    pub backend:              AgentBackend,
-    pub label:                String,
-    pub node:                 String,
+    pub backend: AgentBackend,
+    pub label: String,
+    pub node: String,
     #[serde(default)]
-    pub kind:                 Option<String>,
+    pub kind: Option<String>,
     #[serde(default)]
-    pub goal:                 String,
+    pub goal: String,
     #[serde(default)]
-    pub prompt:               String,
+    pub prompt: String,
     #[serde(default)]
-    pub model:                Option<String>,
+    pub model: Option<String>,
     #[serde(default)]
-    pub provider:             Option<String>,
+    pub provider: Option<String>,
     #[serde(default)]
-    pub reasoning_effort:     Option<String>,
+    pub reasoning_effort: Option<String>,
+    /// The node named `model` itself (not a stylesheet, the graph or the
+    /// agent's default): an ACP agent that cannot take it fails the stage.
     #[serde(default)]
-    pub fidelity:             Option<String>,
+    pub model_explicit: bool,
+    /// The node named `reasoning_effort` itself.
     #[serde(default)]
-    pub default_fidelity:     Option<String>,
+    pub reasoning_effort_explicit: bool,
     #[serde(default)]
-    pub thread_id:            Option<String>,
+    pub fidelity: Option<String>,
     #[serde(default)]
-    pub default_thread:       Option<String>,
+    pub default_fidelity: Option<String>,
     #[serde(default)]
-    pub classes:              Vec<String>,
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub default_thread: Option<String>,
+    #[serde(default)]
+    pub classes: Vec<String>,
     /// The token that fired the node: the incoming edge's `from`,
     /// `fidelity` and `thread_id`.
     #[serde(default)]
-    pub incoming:             Value,
+    pub incoming: Value,
     /// The node is a parallel branch's first node: threads are inert and
     /// `full` degrades.
     #[serde(default)]
-    pub branch:               bool,
+    pub branch: bool,
     /// Read project documents. Agent nodes always do; the flag is a prompt
     /// node's.
     #[serde(default = "default_true")]
-    pub project_memory:       bool,
+    pub project_memory: bool,
     #[serde(default)]
-    pub speed:                Option<String>,
+    pub speed: Option<String>,
     #[serde(default)]
-    pub max_tokens:           Option<i64>,
+    pub max_tokens: Option<i64>,
     /// `[run.model.fallbacks]` as lowered: the chains keyed by the requested
     /// model, references as written. Absent once admission resolved them.
     #[serde(default)]
-    pub fallbacks:            BTreeMap<String, Vec<String>>,
+    pub fallbacks: BTreeMap<String, Vec<String>>,
     /// The plan admission froze for this node (`crate::admission`): the
     /// concrete routes and the notices. Absent when the graph was admitted
     /// without a catalog; the node then builds its own.
     #[serde(default)]
-    pub plan:                 Option<FrozenPlan>,
+    pub plan: Option<FrozenPlan>,
     /// Context compaction, Fabro's values unless the frontend says otherwise
     /// (`crate::compaction`).
     #[serde(default)]
-    pub compaction:           compaction::CompactionSettings,
+    pub compaction: compaction::CompactionSettings,
     /// The workflow's own skill directories (`[run.agent] skills`), searched
     /// after Fabro's conventional ones.
     #[serde(default)]
-    pub skill_dirs:           Vec<String>,
+    pub skill_dirs: Vec<String>,
     /// The sub-agent tools a native session advertises and the bound on its
     /// agent tree; the lowering writes the reference defaults.
     #[serde(default)]
-    pub subagents:            SubagentConfig,
+    pub subagents: SubagentConfig,
     /// Every stage of the workflow, for the preamble.
     #[serde(default)]
-    pub stages:               Value,
+    pub stages: Value,
     #[serde(default)]
-    pub output_schema:        Option<Value>,
+    pub output_schema: Option<Value>,
     #[serde(default = "default_output_retries")]
-    pub output_retries:       u64,
+    pub output_retries: u64,
     #[serde(default)]
-    pub acp:                  Option<Value>,
+    pub acp: Option<Value>,
     /// The workflow environment's secret references, resolved when the agent
     /// starts, for the ACP agent and a native session's tool shells.
     #[serde(default)]
-    pub env:                  BTreeMap<String, EnvValue>,
+    pub env: BTreeMap<String, EnvValue>,
     /// The run's `[run.agent.mcps]` servers a native session connects to.
     #[serde(default)]
-    pub mcps:                 Vec<McpServer>,
+    pub mcps: Vec<McpServer>,
     #[serde(default)]
-    pub on_failure:           Option<Policy>,
+    pub on_failure: Option<Policy>,
     #[serde(default)]
     pub on_retries_exhausted: Option<Policy>,
     /// The node's explicit routes, for failure promotion.
     #[serde(default, rename = "routes")]
-    pub explicit_routes:      Option<ExplicitRoutes>,
+    pub explicit_routes: Option<ExplicitRoutes>,
     #[serde(default)]
-    pub timeout_ms:           Option<u64>,
+    pub timeout_ms: Option<u64>,
     #[serde(default)]
-    pub kv:                   Value,
+    pub kv: Value,
     /// A `for_each` branch's item, rendered as fenced untrusted data by the
     /// branch step. Appended after the prompt, as Fabro appends it.
     #[serde(default)]
-    pub item_data:            Option<String>,
+    pub item_data: Option<String>,
     #[serde(default)]
-    pub nodes:                Value,
+    pub nodes: Value,
 }
 
 fn default_output_retries() -> u64 {
@@ -233,6 +240,16 @@ impl AgentConfig {
 
     fn contract(&self) -> Result<Contract, String> {
         Contract::from_config(self.output_schema.as_ref())
+    }
+
+    /// What an ACP node asks its agent to run on.
+    fn selection(&self) -> Selection {
+        Selection::new(
+            self.model.as_deref(),
+            self.model_explicit,
+            self.reasoning_effort.as_deref(),
+            self.reasoning_effort_explicit,
+        )
     }
 
     /// Fabro's resolution of this node's fidelity and thread. `degrade` is
@@ -347,8 +364,8 @@ impl Step for AgentStep {
         let retain_thread = resolved.fidelity == Fidelity::Full;
         let mut retained: Option<Retained> = None;
         // A native node's fallback plan: its route, then the configured
-        // chain for that model. An ACP node has no plan (the command owns
-        // its model).
+        // chain for that model. An ACP node has no plan: its agent runs the
+        // one model the session selects.
         let mut planned: Option<FrozenPlan> = None;
         if config.backend == AgentBackend::Api {
             let Some(client) = ctx.capability::<PebbleClient>() else {
@@ -480,8 +497,23 @@ impl Step for AgentStep {
             &mut turns,
         ))
         .await;
-        // The route the plan reached, after any failover Pebble ran.
-        let plan = session.plan().unwrap_or(plan);
+        // The route the plan reached, after any failover Pebble ran. An ACP
+        // session's route is its placeholder with the model and effort the
+        // agent reports in effect.
+        let effective = session.acp_effective();
+        let plan = match (session.plan(), &effective) {
+            (Some(plan), _) => plan,
+            (None, Some(effective)) => Plan::single(Route {
+                provider:         "acp".into(),
+                model:            effective.model.clone().unwrap_or_default(),
+                reasoning_effort: effective
+                    .reasoning_effort
+                    .as_deref()
+                    .and_then(|effort| effort.to_ascii_lowercase().parse().ok()),
+                speed:            None,
+            }),
+            (None, None) => plan,
+        };
         let reason = match &result {
             Ok(_) => ShutdownReason::Completed,
             Err(AgentError::Cancelled) => ShutdownReason::Cancelled,
@@ -531,6 +563,18 @@ impl Step for AgentStep {
         let files = session.take_files_touched();
         if !files.is_empty() {
             outcome.output["files_touched"] = json!(files);
+        }
+        // What the ACP agent ran on, when it says: absent for an agent that
+        // reports no model or effort.
+        if let Some(effective) = effective
+            && outcome.output.is_object()
+        {
+            if let Some(model) = effective.model {
+                outcome.output["model"] = json!(model);
+            }
+            if let Some(effort) = effective.reasoning_effort {
+                outcome.output["reasoning_effort"] = json!(effort);
+            }
         }
         let custom = session.metrics(turns);
         outcome.metrics = Metrics {

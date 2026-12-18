@@ -3,7 +3,9 @@
 # `gemini --acp`) use beyond a plain text turn: a permission request for a
 # tool call, `tool_call` and `tool_call_update` reports, a thought chunk, a
 # plan, the session usage extension (`usage_update` and the `usage` a prompt
-# response carries), and `authenticate` before `session/new`. Petri's own
+# response carries), `authenticate` before `session/new`, and model and
+# effort selection (session config options, or the legacy model list).
+# Petri's own
 # test data (`crates/fabro/acceptance/testdata/fake_acp_agent.py` is Fabro's
 # copy and stays as pinned).
 #
@@ -41,6 +43,33 @@
 # ACP_MCP_CAPABILITIES (a JSON object, such as {"http": true}) is what
 # `initialize` advertises as `agentCapabilities.mcpCapabilities`; unset, the
 # agent advertises none (stdio only).
+#
+# Model and effort selection, in any mode:
+#   ACP_CONFIG_OPTIONS    a JSON list returned as `configOptions` by
+#                         `session/new`, as written: `select` options with a
+#                         flat `options` list or groups of them.
+#                         `session/set_config_option` sets an option's
+#                         `currentValue` to a value it offers and answers the
+#                         whole list; a value it does not offer, or an
+#                         unknown `configId`, is a JSON-RPC error.
+#   ACP_EFFORTS_BY_MODEL  a JSON object from a model value to the `options`
+#                         the effort option (category `thought_level`) offers
+#                         once that model is set: its current value moves to
+#                         the first of them when it is no longer offered.
+#   ACP_CONFIG_UPDATE     a JSON list sent as a `config_option_update`
+#                         `session/update` right after `session/new`
+#                         answers, replacing the options.
+#   ACP_MODELS            a JSON object returned as the legacy `models` by
+#                         `session/new` (`availableModels`,
+#                         `currentModelId`). `session/set_model` sets
+#                         `currentModelId` to a model it lists and answers
+#                         `{}`; any other id is a JSON-RPC error.
+#   ACP_SET_ERROR         a message: every `session/set_config_option` and
+#                         `session/set_model` is answered with that error.
+#   ACP_SET_RECORD        a file each set request is appended to, one JSON
+#                         object (`method`, `params`) per line.
+# Without ACP_CONFIG_OPTIONS (or ACP_MODELS) the matching set method is not
+# found, as on an agent that offers no selection.
 import json
 import os
 import sys
@@ -89,6 +118,63 @@ def record(variable, value):
     if os.environ.get(variable):
         with open(os.environ[variable], "w", encoding="utf-8") as file:
             file.write(value)
+
+
+def fail(message, code, text):
+    send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": code, "message": text}})
+
+
+config_options = json.loads(os.environ.get("ACP_CONFIG_OPTIONS", "null"))
+legacy_models = json.loads(os.environ.get("ACP_MODELS", "null"))
+
+
+def offered_values(option):
+    values = []
+    for entry in option.get("options", []):
+        if "options" in entry:
+            values.extend(inner["value"] for inner in entry["options"])
+        else:
+            values.append(entry["value"])
+    return values
+
+
+def record_set(message):
+    if os.environ.get("ACP_SET_RECORD"):
+        with open(os.environ["ACP_SET_RECORD"], "a", encoding="utf-8") as file:
+            file.write(json.dumps(
+                {"method": message["method"], "params": message.get("params", {})},
+                sort_keys=True,
+            ) + "\n")
+
+
+def set_config_option(message):
+    params = message.get("params", {})
+    option = next((o for o in config_options if o.get("id") == params.get("configId")), None)
+    if option is None:
+        fail(message, -32602, f"unknown config option: {params.get('configId')}")
+        return
+    value = params.get("value")
+    if value not in offered_values(option):
+        fail(message, -32602, f"unknown value for {option['id']}: {value}")
+        return
+    option["currentValue"] = value
+    efforts = json.loads(os.environ.get("ACP_EFFORTS_BY_MODEL", "{}"))
+    if option.get("category") == "model" and value in efforts:
+        for other in config_options:
+            if other.get("category") == "thought_level":
+                other["options"] = efforts[value]
+                if other.get("currentValue") not in offered_values(other):
+                    other["currentValue"] = offered_values(other)[0]
+    respond(message, {"configOptions": config_options})
+
+
+def set_model(message):
+    model = message.get("params", {}).get("modelId")
+    if model not in [m["modelId"] for m in legacy_models.get("availableModels", [])]:
+        fail(message, -32602, f"unknown model: {model}")
+        return
+    legacy_models["currentModelId"] = model
+    respond(message, {})
 
 
 def tools_turn(message):
@@ -288,7 +374,25 @@ for line in sys.stdin:
                 "error": {"code": -32000, "message": "Authentication required"},
             })
             continue
-        respond(message, {"sessionId": session_id})
+        opened = {"sessionId": session_id}
+        if config_options is not None:
+            opened["configOptions"] = config_options
+        if legacy_models is not None:
+            opened["models"] = legacy_models
+        respond(message, opened)
+        if os.environ.get("ACP_CONFIG_UPDATE"):
+            config_options = json.loads(os.environ["ACP_CONFIG_UPDATE"])
+            update({"sessionUpdate": "config_option_update", "configOptions": config_options})
+    elif method in ("session/set_config_option", "session/set_model") and (
+        config_options if method == "session/set_config_option" else legacy_models
+    ) is not None:
+        record_set(message)
+        if os.environ.get("ACP_SET_ERROR"):
+            fail(message, -32603, os.environ["ACP_SET_ERROR"])
+        elif method == "session/set_config_option":
+            set_config_option(message)
+        else:
+            set_model(message)
     elif method == "session/prompt":
         if mode == "replies":
             replies_turn(message)

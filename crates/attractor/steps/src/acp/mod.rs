@@ -50,6 +50,11 @@
 //! through the run's secrets); no secret it does not name. The session's
 //! `cwd` is the scope's workspace.
 //!
+//! The session's model and reasoning effort are selected after
+//! `session/new` and before the first prompt, from what the agent offers
+//! (the `selection` module): a stage's own value must apply, a default that
+//! does not is a warning, and [`MODEL_EVENT`] records what is in effect.
+//!
 //! A host's interrupt (`Interrupt` under `$interrupt`) is `session/cancel`
 //! without ending the process: the agent answers the prompt in flight with
 //! stop reason `cancelled`, the client reports [`INTERRUPTED_EVENT`], and the
@@ -61,6 +66,7 @@
 mod command;
 mod hooks;
 mod mcp;
+mod selection;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -82,6 +88,11 @@ pub use self::command::{AgentCommand, EnvValue, resolve_env};
 pub use self::hooks::AcpHooks;
 use self::hooks::{Finished, ToolCall, tool_output};
 pub use self::mcp::{AcpMcpServer, MCP_EVENT, McpDrop, McpReport, McpSupport};
+use self::selection::SessionOptions;
+pub use self::selection::{
+    Choice, Effective, MODEL_EVENT, MODEL_WARNING_EVENT, Requested, SelectError, Selection,
+    Setting, UNAVAILABLE_CLASS, Unavailable,
+};
 use crate::agent::INTERRUPTED_EVENT;
 use crate::hooks::WARNING_EVENT;
 
@@ -94,7 +105,10 @@ pub const BACKEND: &str = "acp";
 /// method, update }` for a `session/update`, `{ session_id, seq, method,
 /// params }` for any other notification, and `{ session_id, seq,
 /// tool_call_id?, method, params, outcome }` for a
-/// `session/request_permission` with the answer Petri gave.
+/// `session/request_permission` with the answer Petri gave, and `{
+/// session_id, seq, method, params, current }` (or `error` in place of
+/// `current`) for a `session/set_config_option` or `session/set_model`
+/// Petri sent, with the value the agent then reported.
 pub const ENVELOPE_KIND: &str = "acp";
 
 /// The JSON-RPC error code ACP reserves for `auth_required`.
@@ -170,6 +184,9 @@ pub struct Client {
     deny_tools:   Option<String>,
     /// Whether the tool-free stage said once that the agent owns its tools.
     denied_once:  bool,
+    /// What the session offers to select from: its config options, or the
+    /// legacy model list.
+    options:      SessionOptions,
 }
 
 /// What arrived from the agent, sorted by JSON-RPC shape.
@@ -230,6 +247,7 @@ impl Client {
             context: None,
             deny_tools: None,
             denied_once: false,
+            options: SessionOptions::default(),
         })
     }
 
@@ -571,6 +589,11 @@ impl Client {
             }
             "tool_call" | "tool_call_update" => self.on_tool_call(&update).await,
             "usage_update" => self.on_usage_update(&update),
+            "config_option_update" => {
+                if let Some(list) = update.get("configOptions") {
+                    self.options.replace_config(list);
+                }
+            }
             _ => {}
         }
         let tool_call_id = update
@@ -724,7 +747,8 @@ impl Client {
     /// was offered and what was dropped, and why. An agent that answers
     /// `session/new` with `auth_required` is authenticated with the API-key
     /// method it advertised (the key is in its environment), then asked
-    /// again.
+    /// again. What the answer offers to select from (`configOptions`, or the
+    /// legacy `models`) is kept for [`Self::select`].
     pub async fn new_session(
         &mut self,
         cwd: &str,
@@ -786,6 +810,7 @@ impl Client {
             .and_then(Value::as_str)
             .ok_or_else(|| AcpError::Protocol("`session/new` returned no sessionId".into()))?;
         self.session_id = Some(session.to_string());
+        self.options = SessionOptions::from_session_new(&result);
         Ok(report)
     }
 

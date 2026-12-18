@@ -50,7 +50,7 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{Context, Decision, IN_HOOK};
-use crate::acp::{self, AgentCommand, Client, Stage};
+use crate::acp::{self, AgentCommand, Client, Selection, Stage};
 use crate::pebble::PebbleClient;
 use crate::pebble::environment::PebbleEnvironment;
 use crate::{agent, permissions};
@@ -785,11 +785,13 @@ enum AcpTask<'a> {
 /// prompt turn, the verdict parsed as on the API. A prompt hook's session is
 /// tool-free (every permission request is rejected); an agent hook's agent
 /// uses its own tools, allowed always, since hooks fire no hooks. The agent
-/// gets the hook's command and its literal `env`; the hook service has no
-/// run secrets, so a `$secret` reference fails the hook open. Fail-open and
-/// the hook's timeout apply as on the API. The session belongs to a task of
-/// its own, as an agent hook's Pebble agent does, so a dropped hook future
-/// still stops the agent.
+/// gets the hook's command and its literal `env`, and is put on the `model`
+/// and `reasoning_effort` its `acp` value carries before the turn (the
+/// `session/set_config_option` exchange is among the hook's envelopes); the
+/// hook service has no run secrets, so a `$secret` reference fails the hook
+/// open. Fail-open and the hook's timeout apply as on the API. The session
+/// belongs to a task of its own, as an agent hook's Pebble agent does, so a
+/// dropped hook future still stops the agent.
 async fn acp_hook(
     hook: &HookDefinition,
     task: AcpTask<'_>,
@@ -850,6 +852,7 @@ async fn acp_hook(
     let work = AcpWork {
         env: env.clone(),
         command,
+        selection: Selection::from_acp(agent_config),
         instructions,
         tools,
         budget: hook.timeout(),
@@ -875,6 +878,10 @@ async fn acp_hook(
 struct AcpWork {
     env:          Arc<dyn ExecEnv>,
     command:      AgentCommand,
+    /// The agent's default model and effort (`model` and `reasoning_effort`
+    /// beside the agent in the hook's `acp`). A hook names neither itself,
+    /// so one the agent cannot take is a warning, never a failure.
+    selection:    Selection,
     instructions: String,
     /// Whether the agent may use its tools (an agent hook) or every
     /// permission request is rejected (a prompt hook).
@@ -930,9 +937,13 @@ impl AcpWork {
                             self.budget.as_millis()
                         )),
                         turn = async {
-                            client.open_session(&workspace).await?;
+                            client.open_session(&workspace).await.map_err(|e| e.to_string())?;
+                            client.select(&self.selection).await.map_err(|e| e.to_string())?;
                             usage.requests = 1;
-                            client.prompt(&self.instructions, &mut control, grace).await
+                            client
+                                .prompt(&self.instructions, &mut control, grace)
+                                .await
+                                .map_err(|e| e.to_string())
                         } => turn.map(|turn| turn.text).map_err(|e| format!("ACP hook agent: {e}")),
                     };
                     usage.usage = Some(json!(client.usage()));
