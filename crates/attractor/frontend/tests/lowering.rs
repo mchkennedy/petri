@@ -2724,6 +2724,17 @@ fn an_acp_stage_resolves_its_model_and_effort_by_precedence() {
         asked(&g, "styled"),
         (some("sheet-model"), false, some("sheet-effort"), false)
     );
+    // On ACP only by the settings default, the node was written for any
+    // backend: its own values win but are not explicit.
+    assert_eq!(
+        asked(&g, "own"),
+        (some("node-model"), false, some("node-effort"), false)
+    );
+    // A node that names ACP itself means its values for the agent.
+    let g = lower(&dot(r#"
+        own [prompt="x", backend="acp", model="node-model", reasoning_effort="node-effort"]
+        start -> own -> exit
+    "#));
     assert_eq!(
         asked(&g, "own"),
         (some("node-model"), true, some("node-effort"), true)

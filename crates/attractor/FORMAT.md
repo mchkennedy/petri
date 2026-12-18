@@ -905,7 +905,10 @@ name, provider, controls, fallbacks), the launch's model
 (`RunSettings::model_override`), the graph's `default_provider`, and a
 `provider` or `speed` a stylesheet wrote. The step config carries `model`,
 `reasoning_effort`, and `model_explicit` / `reasoning_effort_explicit`
-(default false), true only for the node's own attribute.
+(default false), true only for the node's own attribute on a stage that a
+node, a stylesheet rule or the graph put on ACP. A node on ACP only by the run
+settings' default was written for any backend, so its own values are defaults
+too: a model name meant for the API does not fail the stage on an agent.
 
 After `session/new` and before the first `session/prompt` the client selects
 what the stage asks for, from what the agent offers:

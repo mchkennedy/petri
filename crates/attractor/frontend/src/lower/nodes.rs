@@ -345,7 +345,7 @@ impl Ctx<'_> {
         // of `[run.model]` or the launch's model reaches it.
         let settings_agent = acp_backend && self.acp(node, workflow, &mut config);
         if acp_backend {
-            self.acp_model(node, workflow, settings_agent, &mut config);
+            self.acp_model(node, workflow, settings_agent, defaulted, &mut config);
         }
         if !acp_backend {
             for key in ["model", "provider", "reasoning_effort"] {
@@ -558,12 +558,16 @@ impl Ctx<'_> {
     /// settings agent's default when the stage runs on that agent. The
     /// effort: the node's `reasoning_effort`, explicit the same way, else
     /// the settings agent's default. An explicit value must apply when the
-    /// stage runs; any other is a default the agent may not offer.
+    /// stage runs; any other is a default the agent may not offer. A node
+    /// on ACP only by the run settings' default (`defaulted`) was written
+    /// for any backend, so its own values are defaults too: a model name
+    /// meant for the API must not fail the stage on an agent.
     fn acp_model(
         &self,
         node: &NodeDecl,
         workflow: &Workflow,
         settings_agent: bool,
+        defaulted: bool,
         config: &mut Map<String, Value>,
     ) {
         let default = &self.settings.agent;
@@ -573,7 +577,7 @@ impl Ctx<'_> {
                 .text(key)
                 .filter(|value| !value.trim().is_empty())?;
             let styled = self.styled.contains(&(node.id.clone(), key.to_owned()));
-            Some((value, !styled))
+            Some((value, !styled && !defaulted))
         };
         let agent_default = |value: &Option<String>| value.clone().filter(|_| settings_agent);
         let model = own("model")
