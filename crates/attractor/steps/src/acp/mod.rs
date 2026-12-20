@@ -134,9 +134,67 @@ pub enum AcpError {
 }
 
 /// What a completed turn produced.
+///
+/// `text` is the agent's answer: its `agent_message_chunk` texts in order.
+/// One `session/prompt` can carry several assistant messages (a tool loop
+/// answers, calls a tool, answers again), and the chunks of distinct
+/// messages are separated by a blank line rather than glued together, so
+/// the stage's `text` output and its `response.<node>` context value read
+/// as the separate messages they were. A message boundary is a new
+/// `messageId`, a tool call reported after some text, or a follow-up prompt
+/// of the same turn (steering); chunks of one message concatenate as sent.
 #[derive(Clone, Debug, Default)]
 pub struct Turn {
-    pub text: String,
+    pub text:         String,
+    /// The `messageId` of the last chunk that named one.
+    last_message_id:  Option<String>,
+    /// A boundary (a tool call, a follow-up prompt) came after the text so
+    /// far: the next chunk starts a new message.
+    boundary_pending: bool,
+}
+
+impl Turn {
+    /// Appends one `agent_message_chunk` text, starting a new paragraph
+    /// when it begins a new message.
+    fn push_chunk(&mut self, text: &str, message_id: Option<&str>) {
+        if text.is_empty() {
+            return;
+        }
+        let new_message = match (message_id, self.last_message_id.as_deref()) {
+            (Some(id), Some(last)) => id != last,
+            _ => false,
+        };
+        if !self.text.is_empty() && (self.boundary_pending || new_message) {
+            // A blank line between the messages, never more than one.
+            let separator = if self.text.ends_with("\n\n") {
+                ""
+            } else if self.text.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            self.text.push_str(separator);
+        }
+        self.text.push_str(text);
+        self.boundary_pending = false;
+        if let Some(id) = message_id {
+            self.last_message_id = Some(id.to_owned());
+        }
+    }
+
+    /// A tool call or a follow-up prompt: text after it is a new message.
+    /// Before any text there is nothing to separate.
+    fn mark_boundary(&mut self) {
+        if !self.text.is_empty() {
+            self.boundary_pending = true;
+        }
+    }
+
+    /// Drops what the turn said so far (an interrupted prompt's partial
+    /// answer).
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// The stage a client serves, for the events it reports in Petri's own
@@ -584,10 +642,13 @@ impl Client {
                 if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
                     && update.pointer("/content/type").and_then(Value::as_str) == Some("text")
                 {
-                    turn.text.push_str(text);
+                    turn.push_chunk(text, update.get("messageId").and_then(Value::as_str));
                 }
             }
-            "tool_call" | "tool_call_update" => self.on_tool_call(&update).await,
+            "tool_call" | "tool_call_update" => {
+                turn.mark_boundary();
+                self.on_tool_call(&update).await;
+            }
             "usage_update" => self.on_usage_update(&update),
             "config_option_update" => {
                 if let Some(list) = update.get("configOptions") {
@@ -832,6 +893,8 @@ impl Client {
         let mut turn = Turn::default();
         let mut pending = VecDeque::from([text.to_string()]);
         while let Some(prompt) = pending.pop_front() {
+            // A follow-up prompt's answer is a new message.
+            turn.mark_boundary();
             let id = self
                 .request(
                     "session/prompt",
@@ -888,7 +951,7 @@ impl Client {
                 "cancelled" if interrupted => {
                     // The interrupted turn produced no answer; what it said
                     // so far is not the stage's text.
-                    turn.text.clear();
+                    turn.clear();
                     interrupted_event(&self.logs, &self.stage, &session).await;
                     if pending.is_empty() {
                         pending.push_back(self.next_input(control, &session, grace).await?);
@@ -1032,6 +1095,143 @@ fn steer_text(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text of a turn fed chunks (text, `messageId`), tool calls and
+    /// follow-up prompts, in order.
+    enum Feed<'a> {
+        Chunk(&'a str, Option<&'a str>),
+        Tool,
+        Prompt,
+    }
+
+    fn turn_of(feed: &[Feed<'_>]) -> String {
+        let mut turn = Turn::default();
+        for item in feed {
+            match item {
+                Feed::Chunk(text, id) => turn.push_chunk(text, *id),
+                Feed::Tool | Feed::Prompt => turn.mark_boundary(),
+            }
+        }
+        turn.text
+    }
+
+    #[test]
+    fn the_chunks_of_one_message_concatenate_as_sent() {
+        use Feed::Chunk;
+        assert_eq!(
+            turn_of(&[
+                Chunk("Hel", Some("m1")),
+                Chunk("lo, ", Some("m1")),
+                Chunk("world.", Some("m1"))
+            ]),
+            "Hello, world."
+        );
+        // An agent that names no message id is one message.
+        assert_eq!(turn_of(&[Chunk("Hel", None), Chunk("lo", None)]), "Hello");
+        // The first id after unnamed chunks is no boundary: there is no
+        // earlier id to differ from.
+        assert_eq!(
+            turn_of(&[Chunk("Hel", None), Chunk("lo", Some("m1"))]),
+            "Hello"
+        );
+    }
+
+    #[test]
+    fn a_new_message_id_starts_a_new_paragraph() {
+        use Feed::Chunk;
+        assert_eq!(
+            turn_of(&[
+                Chunk("Validate exits 2 — a fault. ", Some("m1")),
+                Chunk("Look.", Some("m1")),
+                Chunk("The plan's step is wrong.", Some("m2")),
+                Chunk("Rerun without it.", Some("m3")),
+            ]),
+            "Validate exits 2 — a fault. Look.\n\nThe plan's step is wrong.\n\nRerun without it."
+        );
+        // A chunk without an id continues the last message.
+        assert_eq!(
+            turn_of(&[Chunk("One", Some("m1")), Chunk(" more", None)]),
+            "One more"
+        );
+    }
+
+    #[test]
+    fn a_tool_call_between_chunks_starts_a_new_paragraph() {
+        use Feed::{Chunk, Tool};
+        // The same message id on both sides of the tool call.
+        assert_eq!(
+            turn_of(&[
+                Chunk("Look.", Some("m1")),
+                Tool,
+                Tool,
+                Chunk("Small.", Some("m1"))
+            ]),
+            "Look.\n\nSmall."
+        );
+        // No message ids at all.
+        assert_eq!(
+            turn_of(&[Chunk("Look.", None), Tool, Chunk("Small.", None)]),
+            "Look.\n\nSmall."
+        );
+        // A tool call before any text separates nothing.
+        assert_eq!(turn_of(&[Tool, Chunk("Done.", None)]), "Done.");
+        // One boundary per tool loop, not one per tool update.
+        assert_eq!(
+            turn_of(&[Chunk("A", Some("m1")), Tool, Tool, Chunk("B", Some("m2"))]),
+            "A\n\nB"
+        );
+    }
+
+    #[test]
+    fn a_follow_up_prompt_starts_a_new_paragraph() {
+        use Feed::{Chunk, Prompt};
+        assert_eq!(
+            turn_of(&[
+                Prompt,
+                Chunk("First.", None),
+                Prompt,
+                Chunk("Steered.", None)
+            ]),
+            "First.\n\nSteered."
+        );
+    }
+
+    #[test]
+    fn text_that_ends_in_newlines_gets_one_blank_line_at_most() {
+        use Feed::{Chunk, Tool};
+        assert_eq!(
+            turn_of(&[Chunk("List:\n", Some("m1")), Chunk("Next", Some("m2"))]),
+            "List:\n\nNext"
+        );
+        assert_eq!(
+            turn_of(&[
+                Chunk("Para.\n\n", Some("m1")),
+                Tool,
+                Chunk("Next", Some("m1"))
+            ]),
+            "Para.\n\nNext"
+        );
+        // Empty chunks change nothing, the boundary included.
+        assert_eq!(
+            turn_of(&[
+                Chunk("A", Some("m1")),
+                Tool,
+                Chunk("", Some("m2")),
+                Chunk("B", Some("m2"))
+            ]),
+            "A\n\nB"
+        );
+    }
+
+    #[test]
+    fn clearing_a_turn_forgets_its_boundaries() {
+        let mut turn = Turn::default();
+        turn.push_chunk("partial", Some("m1"));
+        turn.mark_boundary();
+        turn.clear();
+        turn.push_chunk("answer", Some("m2"));
+        assert_eq!(turn.text, "answer");
+    }
 
     #[test]
     fn the_api_key_method_is_the_marked_one_else_the_named_one() {
