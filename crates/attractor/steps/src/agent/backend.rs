@@ -49,7 +49,8 @@ pub(crate) enum Prompt {
 }
 
 impl Prompt {
-    fn assembled(self) -> String {
+    /// The text an ACP agent receives: the parts in order.
+    pub(crate) fn assembled(self) -> String {
         match self {
             Self::Authored {
                 mut before,

@@ -9,7 +9,10 @@
 //! reads the project documents Fabro's profile selects ([`crate::memory`])
 //! and runs its tools through the hook middleware ([`crate::hooks::tools`]).
 //! An ACP agent gets the same prompt; its tool hooks are best effort and it
-//! never reuses a thread.
+//! never reuses a thread. An ACP stage reports that prompt as the prompt
+//! step does ([`crate::prompt::PROMPT_EVENT`], with the backend and the
+//! agent's program and no model) before its session opens and its model is
+//! selected.
 //!
 //! A native node runs on a fallback plan ([`crate::fallback`]): the route
 //! its model and provider resolve to, then the targets `[run.model.fallbacks]`
@@ -42,7 +45,6 @@ use steps::{Step, StepCtx};
 
 use crate::acp::{AgentCommand, EnvValue, Selection};
 use crate::blobs::{self, OutputStore};
-use crate::compaction;
 use crate::contract::{Contract, Parsed, repair_message, validate};
 use crate::fallback::{self, FrozenPlan, Plan, Route, StageRequest};
 use crate::fidelity::{
@@ -50,8 +52,10 @@ use crate::fidelity::{
 };
 use crate::outcome::{ExplicitRoutes, Stage};
 use crate::pebble::{PebbleClient, Resume};
+use crate::prompt::PROMPT_EVENT;
 use crate::sessions::{self, Retained, SessionService};
 use crate::stage::{self, RunInfo};
+use crate::{compaction, permissions};
 
 pub const KIND: StepKindId = AGENT_KIND;
 
@@ -479,6 +483,29 @@ impl Step for AgentStep {
                 (plan.clone(), Resume::Fresh(plan))
             }
         };
+        // An ACP stage reports the prompt its agent is sent, as the prompt
+        // step does, before the session opens: the model selection that
+        // follows (`attractor.acp.model`) then names the model in effect
+        // over the agent's program. A node with no agent, or with
+        // permissions ACP cannot enforce, fails to open below and reports no
+        // prompt.
+        if config.backend == AgentBackend::Acp
+            && permissions::effective(config.permissions, &ctx) == crate::AgentPermissions::Full
+            && let Ok(command) = config.command()
+        {
+            let prompt = config
+                .session_prompt(resolved.fidelity, &run_id, &contract)
+                .assembled();
+            let _ = ctx
+                .logs
+                .send(ir::StepEvent::Custom(acp_prompt_event(
+                    &config.node,
+                    &ctx,
+                    &command.program,
+                    &prompt,
+                )))
+                .await;
+        }
         let open = Box::pin(Session::open(&config, &mut ctx, resume));
         let mut session = match open.await {
             Ok(session) => session,
@@ -584,6 +611,23 @@ impl Step for AgentStep {
         };
         outcome
     }
+}
+
+/// The [`crate::prompt::PROMPT_EVENT`] payload of an ACP agent stage, in the
+/// prompt step's shape: the backend, the agent's program, no model of its
+/// own (the agent owns it) and no fan-in sources.
+fn acp_prompt_event(node: &str, ctx: &StepCtx, agent: &str, prompt: &str) -> Value {
+    json!({
+        "kind": PROMPT_EVENT,
+        "node": node,
+        "firing": ctx.firing,
+        "attempt": ctx.attempt,
+        "backend": "acp",
+        "model": Value::Null,
+        "agent": agent,
+        "prompt": prompt,
+        "sources": [],
+    })
 }
 
 async fn run_session(

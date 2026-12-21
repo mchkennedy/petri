@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use attractor_steps::acp::{ENVELOPE_KIND, MODEL_EVENT, MODEL_WARNING_EVENT, UNAVAILABLE_CLASS};
+use attractor_steps::prompt::PROMPT_EVENT;
 use attractor_steps::register;
 use frontend_attractor::load;
 use runtime::driver::ExecutionReport;
@@ -250,6 +251,56 @@ async fn a_stage_sets_its_model_then_its_effort_through_config_options() {
         json!(["model", "opus"]),
         json!(["effort", "high"])
     ]);
+}
+
+/// An ACP agent stage reports the prompt it sends as the prompt step does
+/// (`attractor.prompt` with the backend and the agent's program, no model),
+/// before the model selection: a host folding the two in order ends on the
+/// model in effect.
+#[tokio::test]
+async fn a_stage_reports_its_prompt_before_its_model() {
+    let ran = run(
+        "acp-model-prompt-event",
+        "",
+        r#", model="opus""#,
+        &[("ACP_CONFIG_OPTIONS", FLAT)],
+        |_| {},
+    )
+    .await;
+    assert_eq!(
+        ran.report.status,
+        RunStatus::Success,
+        "{:?}",
+        ran.report.state.errors()
+    );
+    let kinds: Vec<String> = ran
+        .report
+        .state
+        .log
+        .events()
+        .filter_map(|event| match event {
+            Event::StepProgressRecorded {
+                ev: StepEvent::Custom(value),
+                ..
+            } => value["kind"].as_str().map(str::to_owned),
+            _ => None,
+        })
+        .filter(|kind| kind == PROMPT_EVENT || kind == MODEL_EVENT)
+        .collect();
+    assert_eq!(kinds, [PROMPT_EVENT, MODEL_EVENT]);
+    let prompts = ran.customs(PROMPT_EVENT);
+    let [event] = prompts.as_slice() else {
+        panic!("one prompt event: {prompts:?}");
+    };
+    assert_eq!(event["node"], "a");
+    assert_eq!(event["backend"], "acp");
+    assert_eq!(event["agent"], "python3");
+    assert_eq!(event["model"], Value::Null);
+    assert_eq!(event["sources"], json!([]));
+    let prompt = event["prompt"].as_str().expect("the prompt text");
+    assert!(prompt.contains("Say hello"), "{prompt}");
+    assert_eq!(ran.prompts, 1);
+    assert_eq!(ran.model_event()["model"], "opus");
 }
 
 /// Grouped options flatten, the options are found by category whatever
