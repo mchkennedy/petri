@@ -36,6 +36,10 @@ pub const CONTAINER_KIND: &str = "docker";
 /// The provider kind host-process scopes go to.
 const HOST_KIND: &str = "host";
 
+/// What a linked run with no provider named is routed to: nothing is ever
+/// registered under it.
+const LINKED_UNNAMED: &str = "linked";
+
 /// What ends a host scope's action host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ActionOwner {
@@ -86,6 +90,10 @@ impl ProviderRegistrations {
 
     pub(crate) fn get(&self, kind: &str) -> Result<&ProviderTransport, String> {
         self.entries.get(kind).ok_or_else(|| {
+            if kind == LINKED_UNNAMED {
+                return "the linked backend names no provider; set SandboxOptions::linked"
+                    .to_owned();
+            }
             format!(
                 "the {kind} provider is not configured for this run, and no provider plugin is \
                  launched in its place"
@@ -322,6 +330,13 @@ impl RoutingExecutor {
             None => match self.options.backend {
                 SandboxBackend::Host | SandboxBackend::Docker => CONTAINER_KIND,
                 SandboxBackend::Daytona => "daytona",
+                // The host names the kind; with no name the backend's own
+                // name has no registration and fails routably at acquire.
+                SandboxBackend::Linked => self
+                    .options
+                    .linked
+                    .as_ref()
+                    .map_or(LINKED_UNNAMED, |linked| linked.kind.as_str()),
             },
         }
     }

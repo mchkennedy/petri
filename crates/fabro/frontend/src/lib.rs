@@ -47,7 +47,7 @@ pub use mcps::MCP_CATALOG_VAR;
 pub use model_layers::LaunchModel;
 use serde_json::Value;
 use smol_str::SmolStr;
-pub use workflow_toml::{ENVIRONMENT_PARAM, LAUNCH_PARAM, Settings};
+pub use workflow_toml::{ENVIRONMENT_PARAM, LAUNCH_PARAM, SANDBOX_PROVIDER_KINDS_VAR, Settings};
 
 /// The warning that marks a settings key Fabro's reference schema refuses as
 /// a Petri extension.

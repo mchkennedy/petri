@@ -58,19 +58,29 @@ pub struct MissingIdentity {
     kind: String,
 }
 
+/// Whether a plugin of `kind` must name its identity: Daytona, whose seed
+/// alone cannot tell two organizations behind the same key apart. A linked
+/// provider answers for itself
+/// ([`crate::ProviderFactory::requires_verified_identity`]).
+pub fn plugin_requires_identity(kind: &str) -> bool {
+    kind == "daytona"
+}
+
 /// The fingerprint a provider serves under: `seed`, plus `:<identity>` when
-/// its health report names one. Daytona must name one, because its seed
-/// alone cannot tell two organizations behind the same key apart.
+/// its health report names one. A provider that `requires_identity` must
+/// name one: its seed alone cannot tell two accounts behind the same key
+/// apart, and a resume or prune would act on the wrong account's sandboxes.
 pub fn verified(
     kind: &str,
     seed: &str,
     health: &ProviderHealth,
+    requires_identity: bool,
 ) -> Result<String, MissingIdentity> {
     let identity = health
         .identity
         .as_deref()
         .filter(|identity| !identity.trim().is_empty());
-    if kind == "daytona" && identity.is_none() {
+    if requires_identity && identity.is_none() {
         return Err(MissingIdentity {
             kind: kind.to_owned(),
         });

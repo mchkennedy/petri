@@ -32,6 +32,8 @@ pub mod in_process;
 #[cfg(test)]
 mod in_process_tests;
 pub mod lease;
+#[cfg(test)]
+mod linked_tests;
 pub mod plugin;
 #[cfg(test)]
 mod reconcile_tests;
@@ -62,7 +64,8 @@ use sandbox_driver_docker_config::{DockerProviderConfig, Health, RegistryAuth, S
 use smol_str::SmolStr;
 
 pub use crate::backend::{
-    DaytonaResources, DaytonaSandboxKind, LostSandbox, SandboxBackend, SandboxOptions,
+    DaytonaResources, DaytonaSandboxKind, LinkedSandbox, LostSandbox, SandboxBackend,
+    SandboxOptions,
 };
 use crate::env::{OneShotRunner, SandboxEnv};
 use crate::gate::RunGate;
@@ -363,6 +366,16 @@ impl SandboxExecutor {
             );
             return Ok(spec);
         }
+        if self.options.backend == SandboxBackend::Linked {
+            let linked = self.options.linked.as_ref().ok_or_else(|| {
+                EnvError::backend(
+                    BACKEND,
+                    "configure",
+                    "the linked backend names no provider; set SandboxOptions::linked",
+                )
+            })?;
+            return build_linked_spec(scope, labels, name, linked);
+        }
         if self.options.backend != SandboxBackend::Daytona {
             if self.options.backend == SandboxBackend::Docker
                 && matches!(scope.runtime.target, RuntimeTarget::HostProcess)
@@ -397,6 +410,51 @@ impl SandboxExecutor {
         self.snapshots.ensure(snapshots, &snapshot).await?;
         Ok(spec)
     }
+}
+
+/// Maps a host-process scope to a linked provider's sandbox: the scope runs
+/// on the sandbox itself, so a container target or services, which would
+/// need a nested Docker, are refused.
+fn build_linked_spec(
+    scope: &ScopeSpec,
+    labels: &[(String, String)],
+    name: &str,
+    linked: &LinkedSandbox,
+) -> Result<SandboxSpec, EnvError> {
+    if !matches!(scope.runtime.target, RuntimeTarget::HostProcess) {
+        return Err(EnvError::backend(
+            &linked.kind,
+            "acquire",
+            format!(
+                "the {} provider runs scopes directly on its sandbox; a container target needs \
+                 the docker or daytona backend",
+                linked.kind
+            ),
+        ));
+    }
+    if !scope.services.is_empty() {
+        return Err(EnvError::backend(
+            &linked.kind,
+            "acquire",
+            format!(
+                "services need a container job, which the {} provider does not run",
+                linked.kind
+            ),
+        ));
+    }
+    let mut spec = SandboxSpec::new(linked.source.clone()).name(name);
+    spec.resources = linked.resources;
+    spec.timers = linked.timers;
+    spec.working_directory.clone_from(&linked.working_directory);
+    spec.provider_config = linked.provider_config.clone();
+    spec.labels.extend(labels.iter().cloned());
+    spec.env.extend(
+        scope
+            .env
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+    );
+    Ok(spec)
 }
 
 fn build_daytona_spec(
