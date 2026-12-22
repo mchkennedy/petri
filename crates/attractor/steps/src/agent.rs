@@ -43,6 +43,7 @@ use serde_json::json;
 use smol_str::SmolStr;
 use steps::{Step, StepCtx};
 
+use crate::acp::admission::{self, AcpDecision, AdmittedEnv, FallbackRoute};
 use crate::acp::{AgentCommand, EnvValue, Selection};
 use crate::blobs::{self, OutputStore};
 use crate::contract::{Contract, Parsed, repair_message, validate};
@@ -187,6 +188,14 @@ pub struct AgentConfig {
     /// starts, for the ACP agent and a native session's tool shells.
     #[serde(default)]
     pub env: BTreeMap<String, EnvValue>,
+    /// The API route the stage falls back to when the host refuses its ACP
+    /// agent (`crate::acp::admission`). Written for ACP nodes only.
+    #[serde(default)]
+    pub fallback_route: Option<FallbackRoute>,
+    /// The environment the host admitted the ACP agent with, applied last.
+    /// Never lowered: set when the stage starts.
+    #[serde(skip)]
+    pub admitted_env: AdmittedEnv,
     /// The run's `[run.agent.mcps]` servers a native session connects to.
     #[serde(default)]
     pub mcps: Vec<McpServer>,
@@ -240,6 +249,7 @@ impl AgentConfig {
     /// the workflow's secrets beneath its own env whichever names it.
     fn command_or(&self, default: Option<&str>) -> Result<AgentCommand, String> {
         acp_command(&self.node, self.acp.as_ref(), &self.env, default)
+            .map(|command| admission::with_admitted_env(command, &self.admitted_env.0))
     }
 
     fn contract(&self) -> Result<Contract, String> {
@@ -351,6 +361,43 @@ impl Step for AgentStep {
             Ok(contract) => contract,
             Err(message) => return fail(message, "bad_config"),
         };
+        // The host's check before an ACP agent starts: start it with the
+        // host's environment, or run the stage on the API agent instead.
+        if config.backend == AgentBackend::Acp
+            && let Ok(command) = config.command()
+            && let Some(decision) = admission::ask(&ctx, config.acp.as_ref(), &command)
+        {
+            let agent = admission::catalog_id(config.acp.as_ref())
+                .map_or_else(|| command.program.clone(), str::to_owned);
+            match decision {
+                AcpDecision::Start { env, account } => {
+                    admission::report_account(&ctx, Some(&agent), account.as_deref()).await;
+                    config.admitted_env = AdmittedEnv(env);
+                }
+                AcpDecision::UseApi { reason } => {
+                    let Some(route) = config.fallback_route.take() else {
+                        return fail(
+                            format!(
+                                "the ACP agent `{agent}` cannot start ({reason}) and node `{}` \
+                                 has no API route to fall back to",
+                                config.node
+                            ),
+                            "acp_unavailable",
+                        );
+                    };
+                    admission::report_fallback(&ctx, Some(&agent), &reason, route.model.as_deref())
+                        .await;
+                    config.backend = AgentBackend::Api;
+                    config.acp = None;
+                    config.model = route.model;
+                    config.provider = route.provider;
+                    config.reasoning_effort = route.reasoning_effort;
+                    config.fallbacks = route.fallbacks;
+                    config.model_explicit = false;
+                    config.reasoning_effort_explicit = false;
+                }
+            }
+        }
         let started = Instant::now();
         stage::record(&ctx);
         let run_id = ctx

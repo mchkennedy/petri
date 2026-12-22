@@ -2204,7 +2204,10 @@ config = { command = "agy", args = ["acp"], env = { K = "v" } }
         .expect("lowers");
     for name in ["a", "p"] {
         let config = &node(&graph, name).step.config;
-        assert_eq!(config["acp"], json!({ "command": "claude-agent-acp" }));
+        assert_eq!(
+            config["acp"],
+            json!({ "command": "claude-agent-acp", "catalog_id": "claude" })
+        );
         assert_eq!(config["model"], "opus", "{name}");
         assert_eq!(config["reasoning_effort"], "high", "{name}");
         assert!(config.get("model_explicit").is_none());
@@ -2219,7 +2222,10 @@ config = { command = "agy", args = ["acp"], env = { K = "v" } }
     .graph
     .expect("lowers");
     let config = &node(&graph, "a").step.config;
-    assert_eq!(config["acp"], json!({ "command": "claude-agent-acp" }));
+    assert_eq!(
+        config["acp"],
+        json!({ "command": "claude-agent-acp", "catalog_id": "claude" })
+    );
     assert_eq!(config["model"], "sonnet");
     assert_eq!(config["reasoning_effort"], "high");
     // An entry may name its agent by `config` and carry no defaults.
@@ -2229,7 +2235,7 @@ config = { command = "agy", args = ["acp"], env = { K = "v" } }
     let config = &node(&graph, "a").step.config;
     assert_eq!(
         config["acp"],
-        json!({ "config": { "command": "agy", "args": ["acp"], "env": { "K": "v" } } })
+        json!({ "config": { "command": "agy", "args": ["acp"], "env": { "K": "v" } }, "catalog_id": "agy" })
     );
     assert!(config.get("model").is_none());
 
@@ -2361,11 +2367,21 @@ acp = { config = { command = 'bare-agent' } }
     };
     assert_eq!(
         acp("default"),
-        json!({ "command": "claude-agent-acp", "model": "opus", "reasoning_effort": "medium" })
+        json!({
+            "command": "claude-agent-acp",
+            "catalog_id": "claude",
+            "model": "opus",
+            "reasoning_effort": "medium"
+        })
     );
     assert_eq!(
         acp("by-id"),
-        json!({ "command": "claude-agent-acp", "model": "sonnet", "reasoning_effort": "high" })
+        json!({
+            "command": "claude-agent-acp",
+            "catalog_id": "claude",
+            "model": "sonnet",
+            "reasoning_effort": "high"
+        })
     );
     assert_eq!(
         acp("inline"),
