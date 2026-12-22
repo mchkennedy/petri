@@ -50,6 +50,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 use smol_str::SmolStr;
 
+use crate::acp::admission::AcpAdmissionHandle;
 use crate::outcome::reported_outcome;
 use crate::pebble::PebbleClient;
 use crate::stage::{RunInfo, ScopeEnvironments};
@@ -306,12 +307,13 @@ struct Config {
 
 /// The local hook service.
 pub struct LocalHooks {
-    ceiling: Mutex<crate::AgentPermissions>,
-    config:  Mutex<Option<Arc<Config>>>,
-    run:     Mutex<Option<RunInfo>>,
-    client:  Mutex<Option<PebbleClient>>,
-    envs:    ScopeEnvironments,
-    http:    executors::HttpClients,
+    ceiling:       Mutex<crate::AgentPermissions>,
+    config:        Mutex<Option<Arc<Config>>>,
+    run:           Mutex<Option<RunInfo>>,
+    client:        Mutex<Option<PebbleClient>>,
+    acp_admission: Mutex<Option<AcpAdmissionHandle>>,
+    envs:          ScopeEnvironments,
+    http:          executors::HttpClients,
 }
 
 tokio::task_local! {
@@ -339,6 +341,7 @@ impl LocalHooks {
             config: Mutex::new(None),
             run: Mutex::new(None),
             client: Mutex::new(None),
+            acp_admission: Mutex::new(None),
             envs,
             http: executors::HttpClients::default(),
         }
@@ -364,6 +367,14 @@ impl LocalHooks {
     /// The model client prompt and agent hooks use.
     pub fn set_client(&self, client: Option<PebbleClient>) {
         *self.client.lock().unwrap_or_else(PoisonError::into_inner) = client;
+    }
+
+    /// The host's check before an ACP hook's agent starts.
+    pub fn set_acp_admission(&self, admission: Option<AcpAdmissionHandle>) {
+        *self
+            .acp_admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = admission;
     }
 
     /// Install the run's hook list, once. Later calls with the same list are
@@ -511,6 +522,11 @@ impl LocalHooks {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        let acp_admission = self
+            .acp_admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let mut merged = Decision::Proceed;
         for hook in matched {
             let started = Instant::now();
@@ -528,6 +544,7 @@ impl LocalHooks {
                         env.as_ref(),
                         client.as_ref(),
                         &self.http,
+                        acp_admission.as_ref(),
                     ),
                 )
                 .await;

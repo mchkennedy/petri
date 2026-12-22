@@ -50,6 +50,7 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{Context, Decision, IN_HOOK};
+use crate::acp::admission::{self, AcpAdmissionHandle, AcpDecision, AcpStart};
 use crate::acp::{self, AgentCommand, Client, Selection, Stage};
 use crate::pebble::PebbleClient;
 use crate::pebble::environment::PebbleEnvironment;
@@ -147,19 +148,47 @@ pub async fn execute(
     env: Option<&Arc<dyn ExecEnv>>,
     client: Option<&PebbleClient>,
     http: &HttpClients,
+    acp_admission: Option<&AcpAdmissionHandle>,
 ) -> Execution {
+    // An ACP hook the host refuses runs as the API hook of its kind, on the
+    // default hook model: the hook's own model, if any, is the agent's id.
+    match &hook.kind {
+        HookKind::Prompt { prompt, .. } if hook.kind.is_acp() => {
+            return match acp_hook(hook, AcpTask::Verdict(prompt), context, env, acp_admission).await
+            {
+                Ok(execution) => execution,
+                Err(_refused) => prompt_hook(hook, prompt, None, context, client).await,
+            };
+        }
+        HookKind::Agent {
+            prompt,
+            max_tool_rounds,
+            ..
+        } if hook.kind.is_acp() => {
+            return match acp_hook(hook, AcpTask::Agent(prompt), context, env, acp_admission).await {
+                Ok(execution) => execution,
+                Err(_refused) => {
+                    agent_hook(
+                        hook,
+                        prompt,
+                        None,
+                        max_tool_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS),
+                        context,
+                        env,
+                        client,
+                    )
+                    .await
+                }
+            };
+        }
+        _ => {}
+    }
     match &hook.kind {
         HookKind::Command { command } => {
             Execution::of(command_hook(hook, command, context, env).await)
         }
         HookKind::Http { url, headers, tls } => {
             Execution::of(http_hook(hook, url, headers, *tls, context, http).await)
-        }
-        HookKind::Prompt { prompt, .. } if hook.kind.is_acp() => {
-            acp_hook(hook, AcpTask::Verdict(prompt), context, env).await
-        }
-        HookKind::Agent { prompt, .. } if hook.kind.is_acp() => {
-            acp_hook(hook, AcpTask::Agent(prompt), context, env).await
         }
         HookKind::Prompt { prompt, model, .. } => {
             prompt_hook(hook, prompt, model.as_deref(), context, client).await
@@ -789,25 +818,29 @@ enum AcpTask<'a> {
 /// and `reasoning_effort` its `acp` value carries before the turn (the
 /// `session/set_config_option` exchange is among the hook's envelopes); the
 /// hook service has no run secrets, so a `$secret` reference fails the hook
-/// open. Fail-open and the hook's timeout apply as on the API. The session
-/// belongs to a task of its own, as an agent hook's Pebble agent does, so a
-/// dropped hook future still stops the agent.
+/// open unless the host's check (`crate::acp::admission`) admits the agent
+/// with a value of that name, which is then masked in the hook's output.
+/// A host that refuses the agent gets `Err` with its reason, and the caller
+/// runs the API form of the hook. Fail-open and the hook's timeout apply as
+/// on the API. The session belongs to a task of its own, as an agent hook's
+/// Pebble agent does, so a dropped hook future still stops the agent.
 async fn acp_hook(
     hook: &HookDefinition,
     task: AcpTask<'_>,
     context: &Context,
     env: Option<&Arc<dyn ExecEnv>>,
-) -> Execution {
+    acp_admission: Option<&AcpAdmissionHandle>,
+) -> Result<Execution, String> {
     let acp_execution = |outcome| Execution {
         backend: acp::BACKEND,
         ..Execution::of(outcome)
     };
     let Some(env) = env else {
-        return acp_execution(Executed::Unsupported(
+        return Ok(acp_execution(Executed::Unsupported(
             "a hook on an ACP agent starts the agent in the sandbox, and no sandbox environment \
              is available at this point"
                 .into(),
-        ));
+        )));
     };
     let agent_config = match &hook.kind {
         HookKind::Prompt { acp, .. } | HookKind::Agent { acp, .. } => acp.as_ref(),
@@ -820,7 +853,30 @@ async fn acp_hook(
         agent::default_command().as_deref(),
     ) {
         Ok(command) => command,
-        Err(message) => return acp_execution(Executed::Unsupported(message)),
+        Err(message) => return Ok(acp_execution(Executed::Unsupported(message))),
+    };
+    let node = context
+        .node_id
+        .clone()
+        .unwrap_or_else(|| format!("hook:{}", hook.name));
+    // The host's check: the admitted environment goes over the agent's own,
+    // and its values are masked like run secrets.
+    let mut admitted = BTreeMap::new();
+    let command = match acp_admission.map(|handle| {
+        handle.0.admit(&AcpStart {
+            node:     &node,
+            agent_id: admission::catalog_id(agent_config),
+            command:  &command,
+            host:     env.shares_host_filesystem(),
+        })
+    }) {
+        None => command,
+        Some(AcpDecision::Start { env, .. }) => {
+            let command = admission::with_admitted_env(command, &env);
+            admitted = env;
+            command
+        }
+        Some(AcpDecision::UseApi { reason }) => return Err(reason),
     };
     let (instructions, tools) = match task {
         AcpTask::Verdict(prompt) => (
@@ -833,11 +889,11 @@ async fn acp_hook(
         ),
         AcpTask::Agent(prompt) => {
             if context.permissions != crate::AgentPermissions::Full {
-                return acp_execution(Executed::Unsupported(
+                return Ok(acp_execution(Executed::Unsupported(
                     "backend=acp cannot enforce restricted agent permissions; set `backend = \
                      \"api\"` on the hook"
                         .into(),
-                ));
+                )));
             }
             (
                 format!(
@@ -856,22 +912,25 @@ async fn acp_hook(
         instructions,
         tools,
         budget: hook.timeout(),
-        node: context
-            .node_id
-            .clone()
-            .unwrap_or_else(|| format!("hook:{}", hook.name)),
+        node,
+        secrets: MapSecrets::new(
+            admitted
+                .into_iter()
+                .map(|(name, value)| (SmolStr::new(name), SmolStr::new(value)))
+                .collect(),
+        ),
     };
     let cancel = CancellationToken::new();
     let guard = cancel.clone().drop_guard();
     let task = tokio::spawn(IN_HOOK.scope(true, work.run(cancel)));
     let outcome = task.await;
     drop(guard);
-    match outcome {
+    Ok(match outcome {
         Ok(execution) => execution,
         Err(error) => acp_execution(Executed::FailedOpen(format!(
             "ACP hook task failed: {error}"
         ))),
-    }
+    })
 }
 
 /// One ACP hook's work, owned by the task that runs it.
@@ -890,6 +949,8 @@ struct AcpWork {
     budget:       Duration,
     /// The stage the envelopes name: the hook's node, else the hook.
     node:         String,
+    /// The values the host admitted the agent with, masked in its output.
+    secrets:      MapSecrets,
 }
 
 impl AcpWork {
@@ -910,7 +971,7 @@ impl AcpWork {
             envelopes
         });
         let grace = self.env.grace();
-        let secrets = MapSecrets::empty();
+        let secrets = self.secrets;
         let stage = Stage {
             node:    SmolStr::new(&self.node),
             firing:  FiringId::new(0),
