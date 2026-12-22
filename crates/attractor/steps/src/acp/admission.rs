@@ -3,7 +3,9 @@
 //! A host may install an [`AcpAdmissionHandle`] capability. Before an agent
 //! or prompt stage starts its ACP agent, the step asks it once per attempt:
 //! [`AcpDecision::Start`] starts the agent with the extra environment the
-//! host gives (applied last, over the agent's own), and
+//! host gives (applied last, over the agent's own; the secret part is
+//! registered with the run's secrets first, so it is masked like a resolved
+//! `$secret`), and
 //! [`AcpDecision::UseApi`] runs the stage on the API agent instead, on the
 //! fallback route the lowering wrote beside the node's agent. With no
 //! capability installed the agent starts as it always has.
@@ -16,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use executor::SecretProvider;
 use ir::Value;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -55,11 +58,14 @@ pub struct AcpStart<'a> {
 /// The host's answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AcpDecision {
-    /// Start the agent, with `env` set over its own environment. `account`
-    /// names whose credentials it runs on.
+    /// Start the agent, with `env` and `secret_env` set over its own
+    /// environment. `secret_env` holds credentials: each value is masked in
+    /// everything the run records. `account` names whose credentials the
+    /// agent runs on.
     Start {
-        env:     BTreeMap<String, String>,
-        account: Option<String>,
+        env:        BTreeMap<String, String>,
+        secret_env: BTreeMap<String, String>,
+        account:    Option<String>,
     },
     /// Run the stage on the API agent instead, saying why.
     UseApi { reason: String },
@@ -121,6 +127,23 @@ pub(crate) fn ask(
         command,
         host: ctx.env.shares_host_filesystem(),
     }))
+}
+
+/// The environment an admitted agent gets: `env` with `secret_env` over it,
+/// each secret value registered with `secrets` (under
+/// `acp-admitted:<NAME>`, so it shadows no name of the run's own) so the
+/// run masks it.
+pub(crate) fn admitted_env(
+    secrets: &dyn SecretProvider,
+    env: BTreeMap<String, String>,
+    secret_env: BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut admitted = env;
+    for (name, value) in secret_env {
+        let _ = secrets.register(&format!("acp-admitted:{name}"), &value);
+        admitted.insert(name, value);
+    }
+    admitted
 }
 
 /// The command with the host's environment applied last, over the agent's

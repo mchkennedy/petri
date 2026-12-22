@@ -370,9 +370,17 @@ impl Step for AgentStep {
             let agent = admission::catalog_id(config.acp.as_ref())
                 .map_or_else(|| command.program.clone(), str::to_owned);
             match decision {
-                AcpDecision::Start { env, account } => {
+                AcpDecision::Start {
+                    env,
+                    secret_env,
+                    account,
+                } => {
                     admission::report_account(&ctx, Some(&agent), account.as_deref()).await;
-                    config.admitted_env = AdmittedEnv(env);
+                    config.admitted_env = AdmittedEnv(admission::admitted_env(
+                        ctx.secrets.as_ref(),
+                        env,
+                        secret_env,
+                    ));
                 }
                 AcpDecision::UseApi { reason } => {
                     let Some(route) = config.fallback_route.take() else {

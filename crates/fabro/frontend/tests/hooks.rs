@@ -3296,8 +3296,9 @@ acp = {{ command = "python3 {}", model = "agent-model" }}
     ]);
     let (client, provider) = scripted(vec![], vec![]);
     let (rt, customs) = runtime_with(&dir, client, AcpDecision::Start {
-        env:     BTreeMap::from([("AGENT_KEY".to_owned(), "host-value-1234".to_owned())]),
-        account: Some("alice".to_owned()),
+        env:        BTreeMap::new(),
+        secret_env: BTreeMap::from([("AGENT_KEY".to_owned(), "host-value-1234".to_owned())]),
+        account:    Some("alice".to_owned()),
     });
     let report = rt.run(graph).await.expect("replay is byte-identical");
     let notes = customs.hook_notes();

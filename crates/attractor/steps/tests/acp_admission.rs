@@ -28,7 +28,7 @@ use runtime::frontend::{CompileInputs, NoFiles};
 use runtime::ir::StepEvent;
 use runtime::{RunOptions, Runtime};
 use serde_json::json;
-use testkit::{RunDir, output_of, status_of};
+use testkit::{RunDir, log_lines, output_of, status_of};
 
 /// Every `StepEvent::Custom` the run emitted, in order.
 #[derive(Default)]
@@ -183,8 +183,9 @@ async fn an_admitted_agent_starts_with_the_hosts_environment_and_reports_its_acc
         ("AGENT_KEY", "from-the-workflow"),
     ]);
     let decision = AcpDecision::Start {
-        env:     BTreeMap::from([("AGENT_KEY".to_owned(), "from-the-host".to_owned())]),
-        account: Some("alice".to_owned()),
+        env:        BTreeMap::new(),
+        secret_env: BTreeMap::from([("AGENT_KEY".to_owned(), "from-the-host".to_owned())]),
+        account:    Some("alice".to_owned()),
     };
     let (report, events, check, provider) = run(&dir, graph, decision, vec![]).await;
     assert_eq!(
@@ -197,6 +198,12 @@ async fn an_admitted_agent_starts_with_the_hosts_environment_and_reports_its_acc
         serde_json::from_str(&fs::read_to_string(&record).expect("the agent recorded its env"))
             .expect("json");
     assert_eq!(seen, json!({ "AGENT_KEY": "from-the-host" }));
+    let lines = log_lines(&report);
+    assert!(
+        lines.iter().any(|line| line == "AGENT_KEY=***"),
+        "the admitted credential the agent printed is masked: {lines:?}"
+    );
+    assert!(!format!("{lines:?}").contains("from-the-host"));
     assert_eq!(*check.asked.lock().expect("not poisoned"), vec![(
         "p".to_owned(),
         None,
@@ -279,8 +286,9 @@ async fn an_agent_stage_takes_the_same_decisions() {
         ("ACP_ENV_RECORD_KEYS", "AGENT_KEY"),
     ]);
     let decision = AcpDecision::Start {
-        env:     BTreeMap::from([("AGENT_KEY".to_owned(), "from-the-host".to_owned())]),
-        account: None,
+        env:        BTreeMap::from([("AGENT_KEY".to_owned(), "from-the-host".to_owned())]),
+        secret_env: BTreeMap::new(),
+        account:    None,
     };
     let (report, events, _, _) =
         run_on(&dir, graph, decision, ScriptedProvider::new(Vec::new())).await;

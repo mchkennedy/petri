@@ -861,7 +861,7 @@ async fn acp_hook(
         .unwrap_or_else(|| format!("hook:{}", hook.name));
     // The host's check: the admitted environment goes over the agent's own,
     // and its values are masked like run secrets.
-    let mut admitted = BTreeMap::new();
+    let secrets = MapSecrets::empty();
     let command = match acp_admission.map(|handle| {
         handle.0.admit(&AcpStart {
             node:     &node,
@@ -871,11 +871,12 @@ async fn acp_hook(
         })
     }) {
         None => command,
-        Some(AcpDecision::Start { env, .. }) => {
-            let command = admission::with_admitted_env(command, &env);
-            admitted = env;
-            command
-        }
+        Some(AcpDecision::Start {
+            env, secret_env, ..
+        }) => admission::with_admitted_env(
+            command,
+            &admission::admitted_env(&secrets, env, secret_env),
+        ),
         Some(AcpDecision::UseApi { reason }) => return Err(reason),
     };
     let (instructions, tools) = match task {
@@ -913,12 +914,7 @@ async fn acp_hook(
         tools,
         budget: hook.timeout(),
         node,
-        secrets: MapSecrets::new(
-            admitted
-                .into_iter()
-                .map(|(name, value)| (SmolStr::new(name), SmolStr::new(value)))
-                .collect(),
-        ),
+        secrets,
     };
     let cancel = CancellationToken::new();
     let guard = cancel.clone().drop_guard();
