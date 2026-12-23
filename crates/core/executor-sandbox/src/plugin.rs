@@ -249,12 +249,16 @@ impl PluginSettings {
     }
 
     fn effective_fingerprint(&self, health: &ProviderHealth) -> Result<String, PluginError> {
-        fingerprint::verified(self.kind.as_str(), &self.fingerprint, health).map_err(|error| {
-            PluginError::Unhealthy {
-                kind:    self.kind.to_string(),
-                status:  "without a verified resource identity",
-                message: error.to_string(),
-            }
+        fingerprint::verified(
+            self.kind.as_str(),
+            &self.fingerprint,
+            health,
+            fingerprint::plugin_requires_identity(self.kind.as_str()),
+        )
+        .map_err(|error| PluginError::Unhealthy {
+            kind:    self.kind.to_string(),
+            status:  "without a verified resource identity",
+            message: error.to_string(),
         })
     }
 

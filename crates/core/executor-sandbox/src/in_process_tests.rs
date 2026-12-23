@@ -77,6 +77,9 @@ struct ScriptedFactory {
     connects:      AtomicUsize,
     /// Held by a test to keep a connection in flight.
     release:       Option<Arc<Notify>>,
+    /// The factory's answer to `requires_verified_identity`, when it
+    /// overrides the plugin rule.
+    identity:      Option<bool>,
 }
 
 impl ScriptedFactory {
@@ -88,6 +91,7 @@ impl ScriptedFactory {
             region: None,
             connects: AtomicUsize::new(0),
             release: None,
+            identity: None,
         }
     }
 
@@ -108,6 +112,11 @@ impl ProviderFactory for ScriptedFactory {
 
     fn region(&self) -> Option<&str> {
         self.region
+    }
+
+    fn requires_verified_identity(&self) -> bool {
+        self.identity
+            .unwrap_or_else(|| fingerprint::plugin_requires_identity(self.kind))
     }
 
     fn network(&self) -> ProviderNetwork {
@@ -236,6 +245,42 @@ async fn daytona_must_verify_its_organization_before_serving() {
 }
 
 #[tokio::test]
+async fn a_linked_provider_that_requires_an_identity_is_refused_without_one() {
+    let factory = Arc::new(ScriptedFactory {
+        identity: Some(true),
+        ..ScriptedFactory::new("boat", vec![healthy(None)])
+    });
+    let error = source(&factory).current().await.err().expect("refused");
+    assert!(error.to_string().contains("identity"), "{error}");
+
+    // The account it acts for is part of the fingerprint: a changed
+    // organization header changes the fingerprint, so a resume or prune
+    // refuses the other account's leases.
+    let mut fingerprints = Vec::new();
+    for team in ["team:a", "team:b"] {
+        let factory = Arc::new(ScriptedFactory {
+            identity: Some(true),
+            ..ScriptedFactory::new("boat", vec![healthy(Some(team))])
+        });
+        let source = source(&factory);
+        source.current().await.expect("verified");
+        fingerprints.push(source.fingerprint().to_owned());
+    }
+    assert_eq!(fingerprints, ["boat:seed:team:a", "boat:seed:team:b"]);
+}
+
+#[tokio::test]
+async fn a_linked_provider_serves_without_an_identity_by_default() {
+    let factory = Arc::new(ScriptedFactory::new("boat", vec![healthy(None)]));
+    let source = source(&factory);
+    source
+        .current()
+        .await
+        .expect("the plugin rule asks only Daytona");
+    assert_eq!(source.fingerprint(), "boat:seed");
+}
+
+#[tokio::test]
 async fn a_closed_source_never_serves() {
     let factory = Arc::new(ScriptedFactory::new("docker", vec![healthy(None)]));
     let closed_first = source(&factory);
@@ -317,14 +362,14 @@ fn networks_follow_the_daemon_they_describe() {
 fn verified_fingerprints_append_a_reported_identity() {
     let health = healthy(Some("organization:org-1"));
     assert_eq!(
-        fingerprint::verified("docker", "docker:default", &healthy(None)).unwrap(),
+        fingerprint::verified("docker", "docker:default", &healthy(None), false).unwrap(),
         "docker:default"
     );
     assert_eq!(
-        fingerprint::verified("daytona", "daytona:u:o:t", &health).unwrap(),
+        fingerprint::verified("daytona", "daytona:u:o:t", &health, true).unwrap(),
         "daytona:u:o:t:organization:org-1"
     );
-    assert!(fingerprint::verified("daytona", "daytona:u:o:t", &healthy(Some(" "))).is_err());
+    assert!(fingerprint::verified("daytona", "daytona:u:o:t", &healthy(Some(" ")), true).is_err());
 }
 
 /// sandbox-driver's Host provider over the run's registry.
