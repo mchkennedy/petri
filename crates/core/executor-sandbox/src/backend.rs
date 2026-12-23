@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use executor::EnvError;
 use ir::RuntimeSpec;
-use sandbox_driver::{NetworkPolicy, Resources, SandboxKind};
+use sandbox_driver::{LifecycleTimers, NetworkPolicy, Resources, SandboxKind, SandboxSource};
 
 const RUNNER_PIN: &str = "f8bbbfd81934";
 const DEFAULT_LABEL: &str = "ubuntu-24.04";
@@ -21,6 +21,10 @@ pub enum SandboxBackend {
     Docker,
     /// A Daytona sandbox, with a nested job container when requested.
     Daytona,
+    /// A provider the host linked in and named in
+    /// [`SandboxOptions::linked`]. The scope runs directly on its sandbox,
+    /// with no nested container.
+    Linked,
 }
 
 impl fmt::Display for SandboxBackend {
@@ -29,6 +33,7 @@ impl fmt::Display for SandboxBackend {
             Self::Host => "host",
             Self::Docker => "docker",
             Self::Daytona => "daytona",
+            Self::Linked => "linked",
         })
     }
 }
@@ -41,8 +46,9 @@ impl FromStr for SandboxBackend {
             "host" => Ok(Self::Host),
             "docker" => Ok(Self::Docker),
             "daytona" => Ok(Self::Daytona),
+            "linked" => Ok(Self::Linked),
             _ => Err(format!(
-                "unknown backend {value:?}; expected host, docker, or daytona"
+                "unknown backend {value:?}; expected host, docker, daytona, or linked"
             )),
         }
     }
@@ -81,6 +87,39 @@ pub struct SandboxOptions {
     pub daytona_kind:      DaytonaSandboxKind,
     /// `None` leaves development mode to the environment and build profile.
     pub plugin_dev:        Option<bool>,
+    /// The sandbox a [`SandboxBackend::Linked`] run creates. Required for
+    /// that backend and ignored by every other.
+    pub linked:            Option<LinkedSandbox>,
+}
+
+/// What a run on a linked provider asks of each sandbox. The scope runs
+/// directly on the sandbox: its environment, the run's labels and the
+/// network policy are added at acquire.
+#[derive(Clone, Debug)]
+pub struct LinkedSandbox {
+    /// The provider kind: a factory the host registered with
+    /// [`crate::InProcessProviders`].
+    pub kind:              String,
+    pub source:            SandboxSource,
+    pub resources:         Resources,
+    pub timers:            LifecycleTimers,
+    /// `None` leaves the workspace to the provider.
+    pub working_directory: Option<String>,
+    /// The provider's own options, passed through untouched.
+    pub provider_config:   serde_json::Value,
+}
+
+impl LinkedSandbox {
+    pub fn new(kind: impl Into<String>, source: SandboxSource) -> Self {
+        Self {
+            kind: kind.into(),
+            source,
+            resources: Resources::default(),
+            timers: LifecycleTimers::default(),
+            working_directory: None,
+            provider_config: serde_json::Value::Null,
+        }
+    }
 }
 
 /// The Daytona offering that hosts a workflow runner.

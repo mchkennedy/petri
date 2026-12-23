@@ -63,6 +63,7 @@
 //! answer. Cancellation (a `Cancel` or `Kill` control, a closed channel) is
 //! the same notification followed by stopping the process.
 
+pub mod admission;
 mod command;
 mod hooks;
 mod mcp;

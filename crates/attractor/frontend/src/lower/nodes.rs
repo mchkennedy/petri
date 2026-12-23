@@ -396,6 +396,11 @@ impl Ctx<'_> {
             config.insert("reasoning_effort".into(), Value::String(effort));
         }
         fallbacks::write(&self.settings, &mut config);
+        // An ACP stage the host refuses runs on the API agent instead, on
+        // the route an API node naming no model would get.
+        if acp_backend {
+            config.insert("fallback_route".into(), self.fallback_route(workflow));
+        }
         let branch_first = threads::is_branch_first(node, workflow, &self.nodes);
         let default_speed = self.settings.model.speed.clone();
         let threads = threads::ThreadAttrs::read(
@@ -469,6 +474,36 @@ impl Ctx<'_> {
         let nodes = self.b.exprs().var("nodes");
         config.insert("nodes".into(), placeholder(nodes));
         Value::Object(config)
+    }
+
+    /// The API route an ACP stage falls back to when the host refuses its
+    /// agent: the launch's model, else the graph's and the run settings'
+    /// defaults, with the run's fallback chains, as an API node naming no
+    /// model of its own is lowered.
+    fn fallback_route(&self, workflow: &Workflow) -> Value {
+        let launch = &self.settings.model_override;
+        let mut route = Map::new();
+        if let Some(model) = launch
+            .name
+            .clone()
+            .or_else(|| workflow.attrs.text("default_model"))
+            .or_else(|| self.settings.model.name.clone())
+        {
+            route.insert("model".into(), Value::String(model));
+        }
+        if let Some(provider) = launch
+            .provider
+            .clone()
+            .or_else(|| workflow.attrs.text("default_provider"))
+            .or_else(|| self.settings.model.provider.clone())
+        {
+            route.insert("provider".into(), Value::String(provider));
+        }
+        if let Some(effort) = self.settings.model.reasoning_effort.clone() {
+            route.insert("reasoning_effort".into(), Value::String(effort));
+        }
+        fallbacks::write(&self.settings, &mut route);
+        Value::Object(route)
     }
 
     /// The backend an LLM node runs on, and where it was named: the node's

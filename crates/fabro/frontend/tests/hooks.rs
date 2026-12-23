@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
+use attractor_steps::acp::admission::{AcpAdmission, AcpAdmissionHandle, AcpDecision, AcpStart};
 use attractor_steps::acp::{ENVELOPE_KIND, MODEL_EVENT};
 use attractor_steps::agent::THREAD_EVENT;
 use attractor_steps::hooks::{REPORT_EVENT, WARNING_EVENT};
@@ -26,6 +27,7 @@ use execution::hooks::{
 };
 use execution::host::{self, HostRun};
 use frontend::{CompileInputs, Lowered, MapFiles};
+use frontend_attractor::hooks::DEFAULT_MODEL as DEFAULT_HOOK_MODEL;
 use ir::{Graph, RunStatus, StepEvent, Value};
 use lithos_llm::types::{ErrorKind, Message, Role, Speed};
 use pebble_coding_agent::test_support::{
@@ -3228,4 +3230,116 @@ prompt = "Should this stage proceed?"
         .map(|(_, payload)| payload)
         .collect();
     assert_eq!(hook_sets.len(), 2, "{hook_sets:?}");
+}
+
+/// A host check that always gives one decision.
+struct FixedAdmission(AcpDecision);
+
+impl AcpAdmission for FixedAdmission {
+    fn admit(&self, _request: &AcpStart<'_>) -> AcpDecision {
+        self.0.clone()
+    }
+}
+
+/// A prompt hook on ACP under the host's check: admitted, its agent gets
+/// the host's environment over its own and the value is masked in the
+/// hook's activity; refused, the hook runs as the API prompt hook on the
+/// default hook model.
+#[tokio::test]
+async fn acp_hooks_ask_the_host_before_their_agent_starts() {
+    let settings = |agent: &Path| {
+        format!(
+            r#"
+[[run.hooks]]
+name = "guard"
+event = "stage_start"
+matcher = "^a$"
+prompt = "Should this stage proceed?"
+backend = "acp"
+acp = {{ command = "python3 {}", model = "agent-model" }}
+"#,
+            agent.display()
+        )
+    };
+    let graph_text = r#"digraph W {
+        start [shape=Mdiamond]
+        exit [shape=Msquare]
+        a [shape=parallelogram, script="echo a > a.txt"]
+        start -> a -> exit
+    }"#;
+    let runtime_with = |dir: &RunDir, client: lithos_llm::Client, decision: AcpDecision| {
+        let mut options = RunOptions::new(dir.path());
+        options.grace = Duration::from_millis(200);
+        options.retention = Retention::Always;
+        options.echo = false;
+        let customs = Arc::new(Customs::default());
+        let rt = Runtime::standard()
+            .observe(customs.clone())
+            .options(options)
+            .capability(PebbleClient(client))
+            .capability(AcpAdmissionHandle(Arc::new(FixedAdmission(decision))));
+        (register(rt), customs)
+    };
+
+    // Admitted: the host's value reaches the agent and is masked.
+    let dir = RunDir::new("hooks-acp-admitted");
+    let agent = scripted_agent(&dir);
+    let record = dir.path().join("env.json");
+    let graph = with_env(lower(graph_text, &settings(&agent)), &[
+        ("ACP_MODE", "replies"),
+        (
+            "ACP_REPLIES",
+            r#"["{\"ok\": false, \"reason\": \"unsafe stage\"}"]"#,
+        ),
+        ("ACP_ENV_RECORD", record.to_str().expect("utf-8")),
+        ("ACP_ENV_RECORD_KEYS", "AGENT_KEY"),
+    ]);
+    let (client, provider) = scripted(vec![], vec![]);
+    let (rt, customs) = runtime_with(&dir, client, AcpDecision::Start {
+        env:        BTreeMap::new(),
+        secret_env: BTreeMap::from([("AGENT_KEY".to_owned(), "host-value-1234".to_owned())]),
+        account:    Some("alice".to_owned()),
+    });
+    let report = rt.run(graph).await.expect("replay is byte-identical");
+    let notes = customs.hook_notes();
+    assert_eq!(
+        report.status,
+        RunStatus::Failed,
+        "ok:false blocks: {notes:?}"
+    );
+    let seen = fs::read_to_string(&record).expect("the agent recorded its env");
+    assert!(seen.contains("host-value-1234"), "{seen}");
+    assert!(provider.completion_requests().is_empty());
+    let activity = format!("{:?}", customs.hook_activity());
+    assert!(!activity.contains("host-value-1234"), "{activity}");
+
+    // Refused: the hook runs as the API prompt hook on the default hook
+    // model (which the scripted catalog does not serve, so it fails open on
+    // the API), never on the agent's own model.
+    let dir = RunDir::new("hooks-acp-refused");
+    let agent = scripted_agent(&dir);
+    let prompts = dir.path().join("prompts.jsonl");
+    let graph = with_env(lower(graph_text, &settings(&agent)), &[(
+        "ACP_PROMPTS_RECORD",
+        prompts.to_str().expect("utf-8"),
+    )]);
+    let (client, _) = scripted(vec![], vec![]);
+    let (rt, customs) = runtime_with(&dir, client, AcpDecision::UseApi {
+        reason: "missing_user_credentials".to_owned(),
+    });
+    let report = rt.run(graph).await.expect("replay is byte-identical");
+    assert_eq!(report.status, RunStatus::Success, "the hook failed open");
+    assert!(!prompts.exists(), "the agent never started");
+    let note = customs
+        .hook_notes()
+        .into_iter()
+        .find(|(n, r)| n == "a" && r["point"] == "before_attempt")
+        .expect("the hook note on a")
+        .1;
+    let message = note["hooks"][0]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("prompt hook model call failed")
+            && message.contains(DEFAULT_HOOK_MODEL),
+        "{note}"
+    );
 }

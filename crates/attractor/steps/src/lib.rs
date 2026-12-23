@@ -141,6 +141,10 @@ pub fn services(runtime: Runtime) -> Runtime {
                     .map_or(AgentPermissions::Full, |ceiling| ceiling.0),
             );
             local.set_client(caps.get::<pebble::PebbleClient>().map(|c| (*c).clone()));
+            local.set_acp_admission(
+                caps.get::<acp::admission::AcpAdmissionHandle>()
+                    .map(|handle| (*handle).clone()),
+            );
         }
         (
             caps.provide(run)

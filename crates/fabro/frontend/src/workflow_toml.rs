@@ -24,18 +24,21 @@
 //!   run's launch defaults; `--dry-run` and `--auto-approve` still win.
 //! - `[run.environment]` and `[environments.<id>]`: the `provider` selects the
 //!   sandbox backend (`local` is the host, `docker` the Docker plugin,
-//!   `daytona` the Daytona plugin) when `--backend` is not given;
-//!   `image.docker` is the scope's container image under those two; `env` is
-//!   the scope environment, with `{{ secrets.NAME }}` as a `$secret` reference
-//!   resolved at spawn; `resources` are the Daytona runner size. The other keys
-//!   Fabro's environment table accepts (`cwd`, `network`, `lifecycle`,
-//!   `labels`, `image.dockerfile`) are the Fabro platform's: known, read by
-//!   nothing here, and accepted silently in every layer, as `[workflow] engine`
-//!   is ([`ENVIRONMENT_KEYS`]). A warning is for a key the lowering reads but
-//!   cannot apply as Fabro does: an image on the `local` provider (which Fabro
-//!   ignores on the host) and `resources` off Daytona. A key neither Petri nor
-//!   Fabro's table knows warns as ignored. Both tables are read from every
-//!   settings layer and merged key by key, the host's settings layer under
+//!   `daytona` the Daytona plugin, and a kind the host declares in
+//!   [`SANDBOX_PROVIDER_KINDS_VAR`] the linked backend) when `--backend` is not
+//!   given; `image.docker` is the scope's container image under Docker and
+//!   Daytona; `env` is the scope environment, with `{{ secrets.NAME }}` as a
+//!   `$secret` reference resolved at spawn; `resources` are the Daytona runner
+//!   size or a linked provider's. The other keys Fabro's environment table
+//!   accepts (`cwd`, `network`, `lifecycle`, `labels`, `image.dockerfile`,
+//!   `image.snapshot`, `image.bootstrap`, `resources.size`) are the Fabro
+//!   platform's: known, read by nothing here, and accepted silently in every
+//!   layer, as `[workflow] engine` is ([`ENVIRONMENT_KEYS`]). A warning is for
+//!   a key the lowering reads but cannot apply as Fabro does: an image on the
+//!   `local` provider (which Fabro ignores on the host) or a linked provider,
+//!   and `resources` on the host or Docker. A key neither Petri nor Fabro's
+//!   table knows warns as ignored. Both tables are read from every settings
+//!   layer and merged key by key, the host's settings layer under
 //!   `.fabro/project.toml` under `workflow.toml` ([`EnvironmentLayers`]), so a
 //!   bundle can name an environment the host's catalog declares.
 //! - `[[run.hooks]]`: the local hook layer beside the workflow, read by
@@ -67,6 +70,37 @@ pub const LAUNCH_PARAM: &str = "fabro.launch";
 
 /// The `Graph.params` key the resolved environment persists under.
 pub const ENVIRONMENT_PARAM: &str = "fabro.environment";
+
+/// The compile variable a host binds to the sandbox provider kinds it links
+/// in beyond `local`, `docker` and `daytona`: a JSON array of kind names, or
+/// one string of names separated by commas or whitespace. An environment on
+/// such a kind runs on Petri's linked backend; its `resources` and its
+/// `image` table are the provider's.
+pub const SANDBOX_PROVIDER_KINDS_VAR: &str = "fabro.sandbox_provider_kinds";
+
+/// The kinds every host has.
+const BUILT_IN_KINDS: &[&str] = &["local", "docker", "daytona"];
+
+/// The kinds the host declared in [`SANDBOX_PROVIDER_KINDS_VAR`].
+fn host_kinds(inputs: &CompileInputs) -> Vec<String> {
+    let names: Vec<String> = match inputs.vars.get(SANDBOX_PROVIDER_KINDS_VAR) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::String(text)) => text
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+    names
+        .into_iter()
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty() && !BUILT_IN_KINDS.contains(&name.as_str()))
+        .collect()
+}
 
 /// Everything `workflow.toml` asks of a run: what the lowering applies
 /// ([`RunSettings`]) and what the Fabro launch keeps for itself.
@@ -170,7 +204,7 @@ pub fn read(
         reader.diags,
     );
     reader.environment_keys(&layers);
-    reader.environment(&layers);
+    reader.environment(&layers, &host_kinds(inputs));
     let mut settings = reader.settings;
     settings.hooks_text = text.map(|text| (path, text));
     settings
@@ -907,7 +941,7 @@ impl Reader<'_> {
     /// environment fills the rest; the launch's selection wins over every
     /// layer's `id`. Every diagnostic names the layer the setting came from.
     /// The platform's keys ([`ENVIRONMENT_KEYS`]) are not inspected.
-    fn environment(&mut self, layers: &EnvironmentLayers) {
+    fn environment(&mut self, layers: &EnvironmentLayers, host_kinds: &[String]) {
         let empty = toml::Table::new();
         let run_env = match (&layers.run_environment, &layers.launch) {
             (Some(run_env), _) => run_env,
@@ -956,16 +990,27 @@ impl Reader<'_> {
             .and_then(toml::Value::as_str)
             .unwrap_or("")
             .to_string();
-        if !matches!(provider.as_str(), "local" | "docker" | "daytona") {
+        let linked = host_kinds.contains(&provider);
+        if !linked && !BUILT_IN_KINDS.contains(&provider.as_str()) {
             let source = at(&format!("{base_table}.provider"));
+            let known = BUILT_IN_KINDS
+                .iter()
+                .map(|kind| (*kind).to_owned())
+                .chain(host_kinds.iter().cloned())
+                .map(|kind| format!("`{kind}`"))
+                .collect::<Vec<_>>();
+            let known = match known.split_last() {
+                Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+                None => String::new(),
+            };
             self.unsupported_in(
                 &source,
                 "workflow_toml.environments.provider",
                 format!(
                     "`[environments.{id}] provider = \"{provider}\"` in `{source}` is not \
-                     `local`, `docker` or `daytona`"
+                     {known}"
                 ),
-                "set the provider to `local`, `docker` or `daytona`",
+                &format!("set the provider to {known}"),
             );
             return;
         }
@@ -1003,6 +1048,15 @@ impl Reader<'_> {
                     "the `local` provider runs on the host; an image applies to `docker` and \
                      `daytona`",
                 );
+            } else if linked {
+                self.ignored_in(
+                    &at(&format!("{table}.image.docker")),
+                    &format!("environments.{id}.image"),
+                    &format!(
+                        "the `{provider}` provider runs scopes directly on its sandbox; a Docker \
+                         image applies to `docker` and `daytona`"
+                    ),
+                );
             } else {
                 environment.image = Some(docker.to_string());
             }
@@ -1010,7 +1064,10 @@ impl Reader<'_> {
         if let Some((resources, table)) = field("resources")
             && let Some(resources) = resources.as_table()
         {
-            if provider == "daytona" {
+            // A linked provider sizes its own sandboxes, `resources.size`
+            // included, which the host passes on; CPU, memory and disk are
+            // read here as for a Daytona runner.
+            if provider == "daytona" || linked {
                 environment.cpu_cores = resources
                     .get("cpu")
                     .and_then(toml::Value::as_integer)
@@ -1097,10 +1154,13 @@ const WORKFLOW_SECTION_KEYS: &[&str] = &["name", "description", "graph", "metada
 /// The `[environments.<id>]` keys Fabro's settings parser accepts
 /// (`EnvironmentLayer` in `fabro-config`). The lowering reads `provider`,
 /// `image.docker`, `resources` and `env`; `cwd`, `network`, `lifecycle`,
-/// `labels` and `image.dockerfile` are the Fabro platform's, which acts on
-/// them around the engine (the working directory, network policy, sandbox
-/// lifecycle and labels, the image build), so they are known here and read
-/// by nothing, as `[workflow] engine` is.
+/// `labels`, `image.dockerfile`, `image.snapshot`, `image.bootstrap` and
+/// `resources.size` are the Fabro platform's, which acts on them around the
+/// engine (the working directory, network policy, sandbox lifecycle and
+/// labels, the image build, a linked provider's snapshot, bootstrap script
+/// and size), so they are known here and read by nothing, as
+/// `[workflow] engine` is. The keys inside `image` and `resources` are not
+/// checked here: Fabro's parser refuses an unknown one.
 const ENVIRONMENT_KEYS: &[&str] = &[
     "provider",
     "cwd",

@@ -172,7 +172,15 @@ impl AgentTable {
                 };
                 match catalog_entry(entry) {
                     Ok(entry) => {
-                        resolved.acp = entry.acp;
+                        // The agent carries the id it came from, so the
+                        // host's check at start knows which agent it is
+                        // asked about.
+                        resolved.acp = entry.acp.map(|mut acp| {
+                            if let Value::Object(map) = &mut acp {
+                                map.insert("catalog_id".into(), Value::String(id.clone()));
+                            }
+                            acp
+                        });
                         resolved.model = resolved.model.or(entry.model);
                         resolved.reasoning_effort =
                             resolved.reasoning_effort.or(entry.reasoning_effort);
@@ -398,7 +406,9 @@ mod tests {
             resolve("id = \"claude\"", Some(&catalog)),
             (
                 ResolvedAgent {
-                    acp:              Some(json!({ "command": "claude-agent-acp" })),
+                    acp:              Some(
+                        json!({ "command": "claude-agent-acp", "catalog_id": "claude" })
+                    ),
                     model:            Some("opus".into()),
                     reasoning_effort: Some("high".into()),
                 },
@@ -410,7 +420,9 @@ mod tests {
             resolve("id = \"claude\"\nmodel = \"sonnet\"", Some(&catalog)),
             (
                 ResolvedAgent {
-                    acp:              Some(json!({ "command": "claude-agent-acp" })),
+                    acp:              Some(
+                        json!({ "command": "claude-agent-acp", "catalog_id": "claude" })
+                    ),
                     model:            Some("sonnet".into()),
                     reasoning_effort: Some("high".into()),
                 },
@@ -419,7 +431,9 @@ mod tests {
         );
         assert_eq!(
             resolve("id = \"agy\"", Some(&catalog)).0.acp,
-            Some(json!({ "config": { "command": "agy", "args": ["acp"], "env": { "K": "v" } } }))
+            Some(
+                json!({ "config": { "command": "agy", "args": ["acp"], "env": { "K": "v" } }, "catalog_id": "agy" })
+            )
         );
         // An id the catalog lacks, an entry that is a reference, and a
         // reference with no catalog at all.

@@ -59,6 +59,7 @@ use steps::{Step, StepCtx};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::acp::admission::{self, AcpDecision, AdmittedEnv, FallbackRoute};
 use crate::acp::{self, AgentCommand, Effective, EnvValue, Selection};
 use crate::agent::backend::{AgentError, Prompt as AgentPrompt, Session, open_acp, spawn_acp};
 use crate::agent::{self, AgentBackend};
@@ -152,6 +153,14 @@ pub struct PromptConfig {
     /// them.
     #[serde(default)]
     pub fallbacks: BTreeMap<String, Vec<String>>,
+    /// The API route the stage falls back to when the host refuses its ACP
+    /// agent (`crate::acp::admission`). Written for ACP nodes only.
+    #[serde(default)]
+    pub fallback_route: Option<FallbackRoute>,
+    /// The environment the host admitted the ACP agent with, applied last.
+    /// Never lowered: set when the stage starts.
+    #[serde(skip)]
+    pub admitted_env: AdmittedEnv,
     /// The plan admission froze for this node (`crate::admission`). Absent
     /// when the graph was admitted without a catalog; the node then builds
     /// its own.
@@ -217,6 +226,7 @@ impl PromptConfig {
             &self.env,
             agent::default_command().as_deref(),
         )
+        .map(|command| admission::with_admitted_env(command, &self.admitted_env.0))
     }
 
     /// The model selector `lithos-llm` resolves: `provider/model` when a
@@ -325,6 +335,51 @@ impl Step for PromptStep {
             Ok(contract) => contract,
             Err(message) => return fail(message, "bad_config"),
         };
+        // The host's check before an ACP agent starts: start it with the
+        // host's environment, or run the prompt on the API instead.
+        if config.backend == AgentBackend::Acp
+            && let Ok(command) = config.command()
+            && let Some(decision) = admission::ask(&ctx, config.acp.as_ref(), &command)
+        {
+            let agent = admission::catalog_id(config.acp.as_ref())
+                .map_or_else(|| command.program.clone(), str::to_owned);
+            match decision {
+                AcpDecision::Start {
+                    env,
+                    secret_env,
+                    account,
+                } => {
+                    admission::report_account(&ctx, Some(&agent), account.as_deref()).await;
+                    config.admitted_env = AdmittedEnv(admission::admitted_env(
+                        ctx.secrets.as_ref(),
+                        env,
+                        secret_env,
+                    ));
+                }
+                AcpDecision::UseApi { reason } => {
+                    let Some(route) = config.fallback_route.take() else {
+                        return fail(
+                            format!(
+                                "the ACP agent `{agent}` cannot start ({reason}) and node `{}` \
+                                 has no API route to fall back to",
+                                config.node
+                            ),
+                            "acp_unavailable",
+                        );
+                    };
+                    admission::report_fallback(&ctx, Some(&agent), &reason, route.model.as_deref())
+                        .await;
+                    config.backend = AgentBackend::Api;
+                    config.acp = None;
+                    config.model = route.model;
+                    config.provider = route.provider;
+                    config.reasoning_effort = route.reasoning_effort;
+                    config.fallbacks = route.fallbacks;
+                    config.model_explicit = false;
+                    config.reasoning_effort_explicit = false;
+                }
+            }
+        }
         // The backend's own setup: the model client and the selector on the
         // API, the agent's command on ACP. Neither runs anything yet.
         let mut backend = match config.backend {

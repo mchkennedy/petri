@@ -135,12 +135,13 @@ impl EnvValue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Environment {
     pub id:        String,
-    /// `local`, `docker` or `daytona`, as written.
+    /// `local`, `docker`, `daytona`, or a provider kind the host linked in,
+    /// as written.
     pub provider:  String,
     /// `image.docker`, when set.
     pub image:     Option<String>,
     pub env:       BTreeMap<String, EnvValue>,
-    /// `resources`, as Daytona runner sizing.
+    /// `resources`, as Daytona runner sizing or a linked provider's.
     pub cpu_cores: Option<u32>,
     pub memory_mb: Option<u64>,
     pub disk_mb:   Option<u64>,
@@ -148,11 +149,13 @@ pub struct Environment {
 
 impl Environment {
     /// The sandbox backend this provider maps to, in the host's spelling.
+    /// Any kind but the three Petri knows is one the host linked in.
     pub fn sandbox_backend(&self) -> &'static str {
         match self.provider.as_str() {
+            "local" => "host",
             "docker" => "docker",
             "daytona" => "daytona",
-            _ => "host",
+            _ => "linked",
         }
     }
 }

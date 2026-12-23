@@ -3107,3 +3107,31 @@ fn an_invalid_level_on_an_acp_node_is_not_also_an_acp_error() {
         "the misspelling is the one error: {found:?}"
     );
 }
+
+/// An ACP stage carries the API route it falls back to when the host
+/// refuses its agent: the graph's default model and provider, as an API
+/// node naming no model gets. An API stage carries none.
+#[test]
+fn acp_stages_carry_the_api_route_they_fall_back_to() {
+    let graph = lower_ok(&dot(r#"
+        graph [acp.command="shared-agent", default_model="sonnet", default_provider="anthropic"]
+        a [prompt="work", backend="acp"]
+        p [shape=tab, prompt="summarize", backend="acp"]
+        b [prompt="work"]
+        start -> a -> p -> b -> exit
+    "#));
+    for name in ["a", "p"] {
+        assert_eq!(
+            node(&graph, name).step.config.get("fallback_route"),
+            Some(&json!({ "model": "sonnet", "provider": "anthropic" })),
+            "{name}"
+        );
+    }
+    assert!(
+        node(&graph, "b")
+            .step
+            .config
+            .get("fallback_route")
+            .is_none()
+    );
+}

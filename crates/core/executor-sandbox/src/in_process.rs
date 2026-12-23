@@ -59,6 +59,14 @@ pub trait ProviderFactory: Send + Sync {
     /// unset value, so a resolved default would refuse its leases.
     fn fingerprint_seed(&self, context: &ProviderContext) -> String;
 
+    /// Whether the provider's health report must name the account it acts
+    /// for before any lease uses it: true when the seed cannot tell two
+    /// accounts behind the same key apart (Daytona, and any cloud provider
+    /// whose key may change its organization). Defaults to the plugin rule.
+    fn requires_verified_identity(&self) -> bool {
+        fingerprint::plugin_requires_identity(self.kind())
+    }
+
     /// Where sandboxes are placed (a Daytona target), when configured.
     fn region(&self) -> Option<&str> {
         None
@@ -291,8 +299,13 @@ impl InProcessSource {
                 ),
             ));
         }
-        let verified = fingerprint::verified(self.factory.kind(), &self.seed, &health)
-            .map_err(|error| self.error("health", error))?;
+        let verified = fingerprint::verified(
+            self.factory.kind(),
+            &self.seed,
+            &health,
+            self.factory.requires_verified_identity(),
+        )
+        .map_err(|error| self.error("health", error))?;
         Ok((provider, verified))
     }
 }

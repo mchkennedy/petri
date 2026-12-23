@@ -12,7 +12,9 @@ use std::{env, fs, process};
 use frontend::{CompileInputs, Frontend};
 use frontend_attractor::hooks;
 use frontend_attractor::kinds::COMMAND_KIND;
-use frontend_fabro::{ACP_AGENT_CATALOG_VAR, Fabro, SETTINGS_HOOKS_VAR, load};
+use frontend_fabro::{
+    ACP_AGENT_CATALOG_VAR, Fabro, SANDBOX_PROVIDER_KINDS_VAR, SETTINGS_HOOKS_VAR, load,
+};
 use serde_json::json;
 use support::*;
 
@@ -2204,7 +2206,10 @@ config = { command = "agy", args = ["acp"], env = { K = "v" } }
         .expect("lowers");
     for name in ["a", "p"] {
         let config = &node(&graph, name).step.config;
-        assert_eq!(config["acp"], json!({ "command": "claude-agent-acp" }));
+        assert_eq!(
+            config["acp"],
+            json!({ "command": "claude-agent-acp", "catalog_id": "claude" })
+        );
         assert_eq!(config["model"], "opus", "{name}");
         assert_eq!(config["reasoning_effort"], "high", "{name}");
         assert!(config.get("model_explicit").is_none());
@@ -2219,7 +2224,10 @@ config = { command = "agy", args = ["acp"], env = { K = "v" } }
     .graph
     .expect("lowers");
     let config = &node(&graph, "a").step.config;
-    assert_eq!(config["acp"], json!({ "command": "claude-agent-acp" }));
+    assert_eq!(
+        config["acp"],
+        json!({ "command": "claude-agent-acp", "catalog_id": "claude" })
+    );
     assert_eq!(config["model"], "sonnet");
     assert_eq!(config["reasoning_effort"], "high");
     // An entry may name its agent by `config` and carry no defaults.
@@ -2229,7 +2237,7 @@ config = { command = "agy", args = ["acp"], env = { K = "v" } }
     let config = &node(&graph, "a").step.config;
     assert_eq!(
         config["acp"],
-        json!({ "config": { "command": "agy", "args": ["acp"], "env": { "K": "v" } } })
+        json!({ "config": { "command": "agy", "args": ["acp"], "env": { "K": "v" } }, "catalog_id": "agy" })
     );
     assert!(config.get("model").is_none());
 
@@ -2361,11 +2369,21 @@ acp = { config = { command = 'bare-agent' } }
     };
     assert_eq!(
         acp("default"),
-        json!({ "command": "claude-agent-acp", "model": "opus", "reasoning_effort": "medium" })
+        json!({
+            "command": "claude-agent-acp",
+            "catalog_id": "claude",
+            "model": "opus",
+            "reasoning_effort": "medium"
+        })
     );
     assert_eq!(
         acp("by-id"),
-        json!({ "command": "claude-agent-acp", "model": "sonnet", "reasoning_effort": "high" })
+        json!({
+            "command": "claude-agent-acp",
+            "catalog_id": "claude",
+            "model": "sonnet",
+            "reasoning_effort": "high"
+        })
     );
     assert_eq!(
         acp("inline"),
@@ -2527,5 +2545,70 @@ script = 'true'
             .any(|d| d.code == "fabro.hooks.backend" && d.message.contains("judge")),
         "{:?}",
         lowered.diagnostics
+    );
+}
+
+/// A provider kind the host declares in `fabro.sandbox_provider_kinds` runs
+/// on the linked backend: its `resources` are read, `resources.size`,
+/// `image.snapshot` and `image.bootstrap` pass as the platform's keys, and
+/// a Docker image warns as ignored. Without the declaration the kind is
+/// refused, naming the kinds the host does have.
+#[test]
+fn a_host_declared_kind_runs_on_the_linked_backend() {
+    let host = "[environments.boat]\nprovider = \"boat\"\n\
+                [environments.boat.resources]\ncpu = 6\nsize = \"large\"\n\
+                [environments.boat.image]\nsnapshot = \"snap_0123\"\ndocker = \"ubuntu:24.04\"\n\
+                [environments.boat.image.bootstrap]\npath = \"tools/prepare.sh\"\n";
+    let inputs = |kinds: Option<serde_json::Value>| {
+        let inputs = CompileInputs::new()
+            .with_var(SETTINGS_HOOKS_VAR, host)
+            .with_var(frontend::LAUNCH_ENVIRONMENT_VAR, "boat");
+        match kinds {
+            Some(kinds) => inputs.with_var(SANDBOX_PROVIDER_KINDS_VAR, kinds),
+            None => inputs,
+        }
+    };
+    for kinds in [json!(["boat"]), json!("boat, other")] {
+        let lowered = load(
+            "wf/w.fabro",
+            &dot("start -> exit"),
+            &files(&[]),
+            &inputs(Some(kinds)),
+        );
+        assert!(
+            !lowered.diagnostics.has_errors(),
+            "{:?}",
+            lowered.diagnostics
+        );
+        let warnings = format!("{:?}", lowered.diagnostics);
+        assert!(
+            warnings.contains("environments.boat.image") && warnings.contains("directly on"),
+            "{warnings}"
+        );
+        assert!(!warnings.contains("resources"), "{warnings}");
+        let graph = lowered.graph.expect("lowers");
+        assert_eq!(graph.params["fabro.environment"]["provider"], json!("boat"));
+        assert_eq!(graph.params["fabro.environment"]["image"], json!(null));
+        assert_eq!(graph.params["fabro.launch"]["cpu_cores"], json!(6));
+        assert_eq!(
+            Fabro::new()
+                .launch_settings(&graph)
+                .sandbox_backend
+                .as_deref(),
+            Some("linked")
+        );
+    }
+
+    let lowered = load(
+        "wf/w.fabro",
+        &dot("start -> exit"),
+        &files(&[]),
+        &inputs(None),
+    );
+    let errors = format!("{:?}", lowered.diagnostics);
+    assert!(lowered.graph.is_none());
+    assert!(
+        errors.contains("`local`, `docker` or `daytona`"),
+        "{errors}"
     );
 }
